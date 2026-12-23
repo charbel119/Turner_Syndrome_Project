@@ -1,6 +1,5 @@
 # Turner Syndrome Project
 
-RNA-seq analysis of 45,X and 46,XX iPSC-derived endothelial cells, with and without TGF-β.
 
 - `Turner_RNAseq_Manuscript.Rmd`: the full analysis
 - `Turner_RNAseq_Manuscript.html`: the finished report 
