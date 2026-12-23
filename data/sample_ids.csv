@@ -1,0 +1,13 @@
+column_in_EC1,sequencing_id,page_lab_name
+Euploid_1,L16_6743,XX_107_cont_EC_A
+Euploid_2,L16_6744,XX_107_cont_EC_B
+Euploid_3,L16_6745,XX_107_cont_EC_C
+Euploid_TGF_1,L16_6746,XX_107_tgfb_EC_A
+Euploid_TGF_2,L16_6747,XX_107_tgfb_EC_B
+Euploid_TGF_3,L16_6748,XX_107_tgfb_EC_C
+Aneuploid_1,L16_6749,X_83_cont_EC_A
+Aneuploid_2,L16_6750,X_83_cont_EC_B
+Aneuploid_3,L16_6751,X_83_cont_EC_C
+Aneuploid_TGF_1,L16_6752,X_83_tgfb_EC_A
+Aneuploid_TGF_2,L16_6753,X_83_tgfb_EC_B
+Aneuploid_TGF_3,L16_6754,X_83_tgfb_EC_C

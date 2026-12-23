@@ -1,0 +1,170 @@
+---
+title: "PAR1 Gene Heatmap: 45,X vs 46,XX (Control Samples)"
+author: "Charbel"
+date: "2025-06-23"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+```{r}
+library(dplyr)
+library(glue)
+library(DESeq2)
+library(edgeR)
+library(biomaRt)
+library(pheatmap)
+library(grid)
+```
+
+## 1. Data Import
+
+```{r}
+Phase <- "EC1"
+cnt <- read.csv(glue(Phase, ".csv"), row.names = 1)
+mtd <- read.csv("EC_mtd.csv", row.names = 1)
+
+all(colnames(cnt) %in% rownames(mtd))
+all(colnames(cnt) == rownames(mtd))
+```
+
+## 2. Build DESeq2 Dataset (for normalization only) and Filter Low Counts
+
+```{r}
+mtd$Karyotype <- factor(mtd$Karyotype, levels = c("46XX", "45XO"))
+mtd$Treatment <- factor(mtd$Treatment, levels = c("Control", "TGF"))
+
+dds <- DESeqDataSetFromMatrix(countData = cnt,
+                               colData = mtd,
+                               design = ~Karyotype*Treatment)
+
+keep <- rowSums(counts(dds)) >= 10
+dds <- dds[keep, ]
+
+cpm_values <- cpm(counts(dds))
+keep <- rowSums(cpm_values >= 0.5) >= 1
+dds <- dds[keep, ]
+
+# only size factors are needed (no DE testing) to get normalized counts
+dds <- estimateSizeFactors(dds)
+
+# This is a small, curated candidate-gene panel (not an exploratory DE
+# scan), so we don't want the low-count/CPM expression filter above to
+# silently drop PAR1 genes that are simply lowly expressed in these cells.
+# Apply the same per-sample size factors to the FULL (unfiltered) count
+# matrix so every PAR1 gene present in the raw counts can be plotted.
+norm_counts_all <- sweep(as.matrix(cnt), 2, sizeFactors(dds), "/")
+```
+
+## 3. Retrieve PAR1 Genes (biomaRt)
+
+```{r}
+# PAR1 genes via biomaRt, using GRCh38 Ensembl PAR1 boundary on the X
+# chromosome (X:10,001-2,781,479), protein-coding genes only
+
+# useMart() hits a single Ensembl host and fails hard if that host is down
+# ("Look at ?useEnsembl for details on how to try a mirror site").
+# connect_biomart() retries across the known Ensembl mirrors instead of
+# failing on the first unreachable one.
+connect_biomart <- function(dataset = "hsapiens_gene_ensembl",
+                             mirrors = c(NA, "useast", "uswest", "asia")) {
+  for (m in mirrors) {
+    mart <- tryCatch({
+      if (is.na(m)) {
+        useEnsembl(biomart = "genes", dataset = dataset)
+      } else {
+        useEnsembl(biomart = "genes", dataset = dataset, mirror = m)
+      }
+    }, error = function(e) NULL)
+    if (!is.null(mart)) {
+      message(glue("Connected to Ensembl BioMart{if (is.na(m)) '' else paste0(' (', m, ' mirror)')}"))
+      return(mart)
+    }
+  }
+  stop("Could not reach any Ensembl BioMart mirror (www/useast/uswest/asia). ",
+       "Check your internet connection or try again later.")
+}
+
+mart2 <- connect_biomart()
+
+par1_region <- "X:10001:2781479"
+par1_gene_info <- getBM(attributes = c("ensembl_gene_id", "hgnc_symbol", "gene_biotype", "start_position"),
+                         filters = "chromosomal_region",
+                         values = par1_region,
+                         mart = mart2)
+
+par1_gene_info <- par1_gene_info %>%
+  dplyr::filter(gene_biotype == "protein_coding", hgnc_symbol != "") %>%
+  dplyr::filter(ensembl_gene_id %in% rownames(cnt)) %>%   # keep only genes present in the count matrix
+  dplyr::filter(hgnc_symbol != "CRLF2") %>%                # excluded: not detected in these samples
+  dplyr::arrange(start_position)
+
+par1_gene_info
+```
+
+## 4. Heatmap of PAR1 Genes (Control Samples Only)
+
+```{r}
+# subset to Control samples only, ordered by Karyotype
+ctrl_mtd <- droplevels(mtd[mtd$Treatment == "Control", , drop = FALSE])
+ctrl_mtd$Group <- ifelse(ctrl_mtd$Karyotype == "46XX", "46,XX", "45,X")
+ctrl_mtd <- ctrl_mtd[order(ctrl_mtd$Group, rownames(ctrl_mtd)), ]
+
+# readable column labels: 46,XX_1..n, 45,X_1..n
+ctrl_mtd$col_label <- paste0(ctrl_mtd$Group, "_", ave(seq_along(ctrl_mtd$Group), ctrl_mtd$Group, FUN = seq_along))
+
+# expression matrix: PAR1 genes x Control samples, symbols as row names
+mat <- norm_counts_all[par1_gene_info$ensembl_gene_id, rownames(ctrl_mtd), drop = FALSE]
+rownames(mat) <- par1_gene_info$hgnc_symbol
+colnames(mat) <- ctrl_mtd$col_label
+mat_log <- log2(mat + 1)
+```
+
+```{r}
+# same house style as heatm() -- square cells, no clustering, row-scaled,
+# no title, no annotation strip/legend
+cell_size <- 16
+
+n_genes   <- nrow(mat_log)
+n_samples <- ncol(mat_log)
+
+# margins sized just for the row/column labels (no annotation strip, legend, or title)
+left_margin   <- 120
+top_margin    <- 60
+right_margin  <- 20
+bottom_margin <- 10
+
+width_px  <- left_margin + n_samples * cell_size + right_margin
+height_px <- top_margin + n_genes * cell_size + bottom_margin
+
+par1_heatmap <- pheatmap(mat_log,
+                          show_rownames = TRUE,
+                          show_colnames = TRUE,
+                          cluster_rows = FALSE,
+                          cluster_cols = FALSE,
+                          scale = "row",
+                          color = colorRampPalette(c("green", "black", "red"))(100),
+                          main = NA,
+                          legend = FALSE,
+                          annotation_legend = FALSE,
+                          cellwidth = cell_size,
+                          cellheight = cell_size,
+                          silent = TRUE)
+
+grid::grid.newpage()
+grid::grid.draw(par1_heatmap$gtable)
+
+# save to PNG at matching dimensions/resolution so the export looks identical
+# to the inline plot above and nothing is cut off
+png(glue("heatmap_PAR1_Control_{Phase}.png"), width = width_px, height = height_px, res = 150)
+grid::grid.newpage()
+grid::grid.draw(par1_heatmap$gtable)
+dev.off()
+```

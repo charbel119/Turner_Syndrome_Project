@@ -1,0 +1,13 @@
+column_in_IPSC,sequencing_id,page_lab_name
+Euploid_1,L16_6725,XX_107_cont_iPSC_A
+Euploid_2,L16_6726,XX_107_cont_iPSC_B
+Euploid_3,L16_6727,XX_107_cont_iPSC_C
+Euploid_TGF_1,L16_6728,XX_107_tgfb_iPSC_A
+Euploid_TGF_2,L16_6729,XX_107_tgfb_iPSC_B
+Euploid_TGF_3,L16_6730,XX_107_tgfb_iPSC_C
+Aneuploid_1,L16_6731,X_83_cont_iPSC_A
+Aneuploid_2,L16_6732,X_83_cont_iPSC_B
+Aneuploid_3,L16_6733,X_83_cont_iPSC_C
+Aneuploid_TGF_1,L16_6734,X_83_tgfb_iPSC_A
+Aneuploid_TGF_2,L16_6735,X_83_tgfb_iPSC_B
+Aneuploid_TGF_3,L16_6736,X_83_tgfb_iPSC_C

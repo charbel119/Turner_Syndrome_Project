@@ -1,0 +1,871 @@
+---
+title: "Differential Gene Expression Analysis: 45XO vs 46XX"
+author: "Charbel"
+date: "2025-06-23"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+
+```{r}
+#define variables 
+Phase = "EC1" #either EC1 or iPSC
+ctrl_only = "no" # either yes if analysing only controls or no if analysing all samples (should be yes if analysing ipsc)
+suffix <- ifelse(ctrl_only=="no", "interaction", Phase)
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+```{r}
+library(ggplot2)
+library(ggrepel)
+```
+
+## 1. Data Import and Structure
+
+```{r}
+library(glue)
+cnt <- read.csv(glue(Phase, ".csv"), row.names = 1)
+str(cnt)
+```
+
+```{r}
+mtd <- read.csv("EC_mtd.csv", row.names = 1)
+str(mtd)
+```
+
+```{r}
+library(dplyr)
+if(ctrl_only=="yes"){
+  mtd <- mtd %>% 
+    filter(Treatment=="Control")
+  cnt <- cnt[,colnames(cnt) %in% rownames(mtd)]
+}
+```
+
+## 2. Data Validation
+
+```{r}
+all(colnames(cnt) %in% rownames(mtd))
+all(colnames(cnt) == rownames(mtd))
+```
+
+## 3. Create DESeq2 Dataset and Filter Low Counts
+
+```{r}
+library(DESeq2)
+mtd$Karyotype <- factor(mtd$Karyotype, levels = c("46XX", "45XO"))
+mtd$Treatment <- factor(mtd$Treatment, levels = c("Control", "TGF"))
+
+if(Phase=="EC1" & ctrl_only=="no"){
+  design <- ~Karyotype*Treatment
+}
+if(ctrl_only=="yes"){
+  design <- ~Karyotype
+}
+
+# factor karyotype and treatment to refine interpretation
+dds <- DESeqDataSetFromMatrix(countData = cnt,
+                              colData = mtd,
+                              design = design)
+
+keep <- rowSums(counts(dds)) >= 10
+dds <- dds[keep, ]
+
+library(edgeR)
+cpm_values <- cpm(counts(dds))
+keep <- rowSums(cpm_values >= 0.5) >= 1
+dds <- dds[keep, ]
+dds
+```
+
+## 4. Run DESeq2
+
+```{r}
+if(Phase=="EC1" & ctrl_only=="no"){
+  dds <- DESeq(dds, test = "LRT", reduced = ~Karyotype+Treatment)
+} else {
+  dds <- DESeq(dds)
+}
+```
+
+```{r}
+resultsNames(dds)
+```
+
+
+```{r}
+## 5. Differential Expression Results
+if(Phase=="EC1"&ctrl_only=="no") {
+  result <- results(dds, name ="Karyotype45XO.TreatmentTGF", alpha = 0.05)
+} else {
+  result <- results(dds, name = "Karyotype_45XO_vs_46XX", alpha = 0.05)
+}
+```
+
+
+```{r}
+library(biomaRt)
+library(tibble)
+mart2 <- useMart("ensembl", dataset = "hsapiens_gene_ensembl")
+ensg_ids <- rownames(result)
+gene_info <- getBM(attributes = c("ensembl_gene_id", "hgnc_symbol", "entrezgene_id"),
+                   filters = "ensembl_gene_id",
+                   values = ensg_ids,
+                   mart = mart2)
+result_all_chr <- as.data.frame(result)
+result_all_chr$hgnc_symbol <- gene_info$hgnc_symbol[match(rownames(result), gene_info$ensembl_gene_id)]
+result_all_chr$entrezID <- gene_info$entrezgene_id[match(rownames(result), gene_info$ensembl_gene_id)]
+result_all_chr
+```
+
+```{r}
+# save DEGs
+DEG_list <- result_all_chr %>% 
+  dplyr::filter(padj<0.05)
+  write.csv(DEG_list, glue("{suffix}_DEGs.csv"))
+```
+
+
+```{r}
+# filter for genes on the X chromosome
+x_gene_info <- getBM(attributes = c("ensembl_gene_id", "hgnc_symbol"),
+                   filters = c("ensembl_gene_id", "chromosome_name"),
+                   values = list(ensg_ids, "X"),
+                   mart = mart2)
+result_x <- result_all_chr[rownames(result_all_chr) %in% x_gene_info$ensembl_gene_id,]
+result_x$hgnc_symbol <- x_gene_info$hgnc_symbol[match(rownames(result_x), x_gene_info$ensembl_gene_id)]
+result_x
+```
+
+```{r}
+# filter for ribosomal genes on the X chromosome
+rib_patterns <- "^RPL|^RPS"
+
+rib_function <- function(gene.info){
+  rib_genes <- gene.info[grepl(rib_patterns, gene.info$hgnc_symbol, ignore.case = TRUE), ]
+  result_rib <- result_all_chr[rownames(result_all_chr) %in% rib_genes$ensembl_gene_id, ]
+  result_rib$hgnc_symbol <- rib_genes$hgnc_symbol[match(rownames(result_rib), rib_genes$ensembl_gene_id)]
+  result_rib
+}
+x_result_rib <- rib_function(x_gene_info)
+all_rib_result <- rib_function(gene_info)
+```
+
+```{r}
+# filter for contractile genes for all coefficients
+contractile_genes <- c("ACTA2", "CNN1", "TAGLN", "MYH11", "TSPAN2", "ITGA8", "SMTN", "DHX32OS", "SERPINE1", "FN1", "COL1A1", "MMP14", "SMAD7", "MYH10", "CNN2", "MYLK", "MYL9", "TPM1", "TPM2", "ACTG2", "VIM", "ITGA5", "ITGB1", "FLNA", "FLNB", "RHOA", "RHOC", "RHOB", "ROCK1", "ROCK2", "ARHGEF1", "ARHGEF2", "ARHGEF11", "DIAPH1", "CTGF", "EDN1", "PDGFRB", "COL1A2", "COL3A1", "VCL", "PXN", "TLN1")
+
+# for interaction
+res_contract <- result_all_chr[result_all_chr$hgnc_symbol %in% contractile_genes,]
+res_contract
+```
+
+##  Top Differentially Expressed Genes
+
+```{r}
+library(dplyr)
+library(stringr)
+library(glue)
+library(gt)
+
+top_DEG <- function(result, descriptor, hgnc){
+  result_df <- as.data.frame(result) %>% 
+    filter({{hgnc}} != "NA") %>% 
+    filter(padj<0.05) %>% 
+    arrange(padj) %>%
+    filter(!str_detect({{hgnc}}, "P\\d{1,2}$"))
+  best_genes <- result_df %>% 
+    arrange(padj) %>% 
+    head(30)
+  display_genes <- best_genes %>%
+    mutate(padj = format(padj, scientific = TRUE, digits = 5))
+  
+  tbl <- knitr::kable(display_genes, caption = glue("Top Differentially Expressed Genes {descriptor}, of {suffix}"))
+  
+  # Save as PDF using gt
+  display_genes %>%
+    gt::gt() %>%
+    gt::tab_header(title = glue("Top Differentially Expressed Genes {descriptor}, of {suffix}")) %>%
+    gt::gtsave(glue("top_DEG_{descriptor}_{suffix}.pdf"))
+  
+  return(list(best_Genes = best_genes, table = tbl, sig_Genes = result_df))
+}
+
+best_genes_all <- top_DEG(result_all_chr, "on All Chromosomes", hgnc_symbol)
+best_genes_all$table
+```
+
+```{r}
+#top DEGs on X chromosome
+best_genes_x <- top_DEG(result_x, "on X Chromosome", hgnc_symbol)
+best_genes_x$table
+```
+
+```{r}
+best_genes_x_rib <- top_DEG(x_result_rib, "of Ribosomal Genes on the X Chromosome", hgnc_symbol)
+best_genes_x_rib$table
+```
+
+```{r}
+best_genes_rib_all <- top_DEG(all_rib_result, "of Ribosomal Genes", hgnc_symbol)
+best_genes_rib_all$table
+```
+
+```{r}
+#DEG of contractile genes
+best_genes_contractile <- top_DEG(res_contract, "of Contractile Genes", hgnc_symbol)
+best_genes_contractile$table
+```
+
+### examining particular genes of interest
+```{r}
+result_df <- as.data.frame(result_all_chr)
+
+genes_of_interest<- c("TIMP3", "TIMP1", "ADGRG6", "GPR126") # can be added to if needed
+for(g in genes_of_interest){
+  print(result_df[result_df$hgnc_symbol=={{g}},])
+}
+```
+## Get Percentile of ribosomal DEGs
+```{r}
+# get row number and number of observations
+row_index <- 1:nrow(result_all_chr)
+result_all_chr$nrow <- row_index
+
+max_row <- max(row_index)
+
+# calculate percentile
+result_all_chr$percentile <- ((max_row - result_all_chr$nrow)/max_row)*100
+head(result_all_chr$percentile)
+```
+
+```{r}
+result_all_chr$ribosomal <- ifelse(grepl("^RP[LS]", result_all_chr$hgnc_symbol), "yes", "no")
+```
+
+## 9. Heatmap of Top Genes
+
+```{r}
+library(pheatmap)
+heatm <- function(genes, title){
+  top_genes <- rownames(genes[order(genes$padj), ])
+norm_counts <- counts(dds, normalized = TRUE)
+top_counts <- norm_counts[top_genes, ]
+# Replace row names with gene symbols for heatmap
+eng_symbol <- rownames(top_counts)
+rownames(top_counts) <- result_all_chr$hgnc_symbol[match(rownames(top_counts),rownames(result_all_chr))]
+pheatmap(log2(top_counts + 1),
+         annotation_col = mtd,
+         show_rownames = TRUE,
+         cluster_rows = FALSE,
+         cluster_cols = FALSE,
+         scale = "row",
+         color = colorRampPalette(c("green", "black", "red"))(100),
+         main = glue("{title}, of {suffix}"))
+}
+
+
+pdf(glue("heatmap_{suffix}.pdf"))
+
+heat_all_chr <- heatm(best_genes_all$best_Genes, "Heatmap of Top Differentially Expressed Genes")
+heat_x <- heatm(best_genes_x$best_Genes, "Heatmap of Top Differentially Expressed Genes on the X Chromosome")
+heat_rib_x <- heatm(best_genes_x_rib$best_Genes, "Heatmap of Top Differentially Expressed Ribosomal Genes on the X Chromosome")
+heat_rib_allchr <- heatm(best_genes_rib_all$best_Genes, "Heatmap of Top Differentially Expressed Ribosomal Genes")
+heat_contractile <- heatm(best_genes_contractile$sig_Genes, "Heatmap of Differentially Expresssed Contractile Genes")
+dev.off()
+```
+
+## Heatmap of Endothelial Cell Markers
+markers from https://www.nature.com/articles/s41591-024-03376-x
+
+```{r}
+endo_markers <- c("CDH5", "VWF", "PECAM1", "EGFL7", "TMEM88", "CLEC14A")
+endo_marker_res <- result_all_chr[result_all_chr$hgnc_symbol %in% endo_markers, ]
+heat_endo <- heatm(endo_marker_res, "Heatmap of Endothelial Cell Markers")
+```
+
+## Volcano Plot
+```{r}
+# for ribosomal genes
+source("volcano.R")
+volcano.df <- volcano_df(result_all_chr)
+pdf(glue("{suffix}_ribosomal_volcano_plot.pdf"))
+
+volcano_df_rib <- volcano.df[volcano.df$ribosomal=="yes",]
+
+volcano_plot(volcano_df_rib)
+dev.off()
+```
+
+
+```{r}
+# x chromosome
+volcano_df_x <- volcano_df(result_x)
+
+pdf(glue("{suffix}_X_genes_volcano_plot.pdf"))
+
+volcano_plot(volcano_df_x)
+dev.off()
+```
+
+
+## GSEA of OXPHOS and Glycolosis gene set in controls
+
+```{r}
+library(org.Hs.eg.db)
+library(clusterProfiler)
+```
+
+```{r}
+result_all_chr <- result_all_chr[order(-result_all_chr$stat),] %>%  
+  dplyr::filter(!is.na(entrezID), !duplicated(entrezID))
+result_all_chr
+```
+
+```{r}
+gene_list <- result_all_chr$stat
+names(gene_list) <- result_all_chr$entrezID
+```
+
+```{r}
+library("msigdbr")
+msig_h <- msigdbr(species = "Homo sapiens", category = "H") %>%
+    dplyr::select(gs_name, ncbi_gene) %>%
+    dplyr::rename(ont = gs_name) %>% 
+    dplyr::filter(ont == "HALLMARK_GLYCOLYSIS" | ont=="HALLMARK_OXIDATIVE_PHOSPHORYLATION")
+msig_h
+```
+
+```{r}
+msig_gsea <- GSEA(gene_list, TERM2GENE = msig_h)
+msig_gsea
+```
+
+## GSEA Gene Ontology
+
+```{r}
+msig_go <- msigdbr(species = "Homo sapiens", collection = "C5") %>%
+    dplyr::select(gs_name, ncbi_gene)
+msig_gsea_go <- GSEA(gene_list, TERM2GENE = msig_go)
+head(msig_gsea_go@result[["ID"]])
+```
+
+```{r}
+msig_h <- msigdbr(species = "Homo sapiens", collection = "H") %>%
+    dplyr::select(gs_name, ncbi_gene)
+msig_gsea_h <- GSEA(gene_list, TERM2GENE = msig_h)
+head(msig_gsea_h@result[["ID"]]) 
+```
+
+```{r}
+msig_kegg <- msigdbr(species = "Homo sapiens", collection = "C2") %>%
+    dplyr::select(gs_name, ncbi_gene)
+msig_gsea_kegg <- GSEA(gene_list, TERM2GENE = msig_kegg)
+head(msig_gsea_kegg@result[["ID"]])
+```
+
+```{r}
+library(ggplot2)
+library(dplyr)
+library(glue)
+
+gsea <- list(GO = msig_gsea_go, KEGG = msig_gsea_kegg, Hallmark = msig_gsea_h)
+collections <- c("GO", "KEGG", "Hallmark")
+
+gsea_barplot <- function(
+    gsea_result,           # S4 object of class gseaResult
+    collection,            # character scalar, e.g. "GO", "Hallmark", "KEGG"
+    n_top        = 10,     # number of top positive & top negative pathways to show
+    fdr_cutoff   = 0.05,   # FDR threshold that controls colour shading
+    title        = NULL,   # optional plot title (defaults to collection name)
+    pdf_width    = 12,     # inches
+    pdf_height   = 8       # inches
+) {
+
+  # ── 0. Auto-title ─────────────────────────────────────────────────────────────
+  if (is.null(title)) title <- glue("GSEA – {collection}")
+
+  # ── 1. Build output filename ──────────────────────────────────────────────────
+  output_file <- glue("barplot_GSEA_{collection}_{suffix}.pdf")
+
+  # ── 2. Extract result table ───────────────────────────────────────────────────
+  df <- as.data.frame(gsea_result@result)
+
+  required_cols <- c("Description", "NES", "p.adjust")
+  if (!all(required_cols %in% colnames(df))) {
+    stop(glue(
+      "[{collection}] gseaResult must contain columns: Description, NES, p.adjust"
+    ))
+  }
+
+  # ── 3. Select top n positive and top n negative pathways by |NES| ─────────────
+  df_pos <- df %>%
+    filter(NES > 0) %>%
+    arrange(desc(NES)) %>%
+    slice_head(n = n_top)
+
+  df_neg <- df %>%
+    filter(NES < 0) %>%
+    arrange(NES) %>%
+    slice_head(n = n_top)
+
+  df_plot <- bind_rows(df_pos, df_neg) %>%
+    mutate(
+      sig       = p.adjust <= fdr_cutoff,
+      direction = ifelse(NES > 0, "pos", "neg"),
+      fill_group = case_when(
+        direction == "pos" & sig  ~ "pos_sig",
+        direction == "pos" & !sig ~ "pos_ns",
+        direction == "neg" & sig  ~ "neg_sig",
+        direction == "neg" & !sig ~ "neg_ns"
+      ),
+      # Order bars so the largest NES is at the top of the plot
+      Description = factor(Description, levels = Description[order(NES)])
+    )
+
+  # ── 4. Colour palette ─────────────────────────────────────────────────────────
+  fill_colours <- c(
+    pos_sig = "#2E6DA4",   # dark steel blue  – significant positive
+    pos_ns  = "#A8C4DE",   # light steel blue – non-significant positive
+    neg_sig = "#E07B39",   # dark orange      – significant negative
+    neg_ns  = "#F5C98A"    # light orange     – non-significant negative
+  )
+
+  # ── 5. Legend labels ──────────────────────────────────────────────────────────
+  legend_labels <- c(
+    pos_sig = glue("FDR \u2264 {fdr_cutoff}"),
+    pos_ns  = glue("FDR > {fdr_cutoff}"),
+    neg_sig = glue("FDR \u2264 {fdr_cutoff}"),
+    neg_ns  = glue("FDR > {fdr_cutoff}")
+  )
+
+  # ── 6. Build plot ─────────────────────────────────────────────────────────────
+  p <- ggplot(df_plot, aes(x = NES, y = Description, fill = fill_group)) +
+    geom_col(width = 0.75, colour = "white", linewidth = 0.25) +
+    geom_vline(xintercept = 0, colour = "grey40", linewidth = 0.4) +
+
+    scale_fill_manual(
+      values = fill_colours,
+      labels = legend_labels,
+      breaks = c("pos_sig", "pos_ns", "neg_sig", "neg_ns"),
+      guide  = guide_legend(
+        title        = NULL,
+        nrow         = 1,
+        override.aes = list(shape = 22, size = 5)
+      )
+    ) +
+
+    labs(
+      x     = "Normalized Enrichment Score",
+      y     = NULL,
+      title = title
+    ) +
+
+    theme_classic(base_size = 12) +
+    theme(
+      axis.text.y        = element_text(colour = "grey20", size = 10),
+      axis.text.x        = element_text(colour = "grey20"),
+      axis.title.x       = element_text(colour = "grey20", margin = margin(t = 6)),
+      axis.line          = element_line(colour = "grey60"),
+      axis.ticks         = element_line(colour = "grey60"),
+      legend.position    = "top",
+      legend.key.size    = unit(0.9, "lines"),
+      legend.text        = element_text(size = 10),
+      panel.grid.major.x = element_line(colour = "grey92", linewidth = 0.4),
+      panel.grid.minor.x = element_blank(),
+      plot.title         = element_text(face = "bold", size = 13, hjust = 0.5),
+      plot.margin        = margin(10, 20, 10, 10)
+    )
+
+  # ── 7. Save as PDF ────────────────────────────────────────────────────────────
+  ggsave(
+    filename = output_file,
+    plot     = p,
+    width    = pdf_width,
+    height   = pdf_height,
+    device   = cairo_pdf   # vector text – renders correctly on all platforms
+  )
+
+  message(glue("Saved: {output_file}"))
+  invisible(p)
+}
+mapply(gsea_barplot, gsea, collection = collections)
+```
+
+
+```{r}
+save_ridgeplot <- function(gsea, collection){
+  r.plot <- ridgeplot(gsea) + labs(x = "Enrichment Distribution") + theme(axis.text.y = element_text(size = 4))
+  png(glue("ridgeplot_{collection}_{suffix}.png"), res = 250, width = 2000, height = 1300)
+  print(r.plot)
+  dev.off()
+}
+
+mapply(save_ridgeplot, gsea, collections)
+```
+
+```{r}
+endmt_genes <- result_all_chr[result_all_chr$entrezID %in% msig_gsea_h@geneSets$HALLMARK_EPITHELIAL_MESENCHYMAL_TRANSITION,]
+sig_endmt_genes <- endmt_genes[endmt_genes$padj<0.05 & abs(endmt_genes$log2FoldChange)>2,]
+sig_endmt_genes$Expression <- ifelse(sig_endmt_genes$log2FoldChange>0, "Upregulated", "Downregulated")
+head(sig_endmt_genes)
+
+p <- ggplot(sig_endmt_genes, aes(x = Expression, y = hgnc_symbol)) +
+  geom_point(aes(color = Expression, size = abs(log2FoldChange)), alpha = 0.7) +
+  scale_color_manual(values = c("Downregulated" = "green3", "Upregulated" = "red")) +
+  scale_size_continuous(name = "|log2FC|", range = c(3, 10)) +
+  theme_bw(base_size = 12) +
+  theme(
+    axis.text.y = element_text(size = 10),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank()
+  ) +
+  labs(
+    x =glue("Expression Level (45XO compared to 46XX) in {suffix}"),
+    y = "Gene",
+    title = "Gene Expression",
+    subtitle = "Color = Expression Direction, Size = |log2 Fold Change| (threshold |lfc| >2)"
+  )
+
+# Display the plot
+print(p)
+```
+
+## GSEA Custom ENDMT regulator set
+
+```{r}
+endmt_effectors <- c(
+  "PECAM1",
+  "VWF",
+  "CDH5",
+  "KDR",
+  "TEK",
+  "EMCN",
+  "RAMP2",
+  "ROBO4",
+  "ESAM",
+  "KLF2",
+  "KLF4",
+  "SNAI1",
+  "SNAI2",
+  "TWIST1",
+  "ZEB1",
+  "ZEB2",
+  "VIM",
+  "ACTA2",
+  "TAGLN",
+  "CNN1",
+  "FN1",
+  "COL1A1",
+  "COL1A2",
+  "COL3A1",
+  "COL5A1",
+  "POSTN",
+  "SPARC",
+  "CTGF",
+  "SERPINE1",
+  "LOX",
+  "PLOD2",
+  "TIMP1",
+  "TIMP3",
+  "MMP2",
+  "MMP9",
+  "TGFB1I1",
+  "SMAD7"
+)
+endmt_eff <- result_all_chr[result_all_chr$hgnc_symbol %in% endmt_effectors,]
+endmt_eff_entrez <- endmt_eff$entrez
+endmt_eff_entrez <- endmt_eff_entrez %>% as.data.frame()
+endmt_eff_entrez$pathway <- "EFFECTOR_SET"
+endmt_eff_entrez$entrez_id <- endmt_eff_entrez$`.`
+endmt_eff_entrez <- endmt_eff_entrez[,2:3]
+endmt_eff_entrez
+```
+
+```{r}
+custom_gsea <- GSEA(gene_list, TERM2GENE = endmt_eff_entrez)
+custom_gsea
+```
+
+```{r}
+ridgeplot(custom_gsea) + labs(x = "Enrichment Distribution") + theme(axis.text.y = element_text(size = 10))
+```
+
+```{r}
+norm_counts <- counts(dds, normalized = T)
+hgnc_symbol <- result_all_chr %>% 
+  select(hgnc_symbol)
+for (gene in rownames(endmt_eff)) {
+  gene_counts <- norm_counts[gene,]
+  hgnc <- hgnc_symbol[gene, ]
+  plot_df <- data.frame(
+    sample = names(gene_counts),
+    expression = gene_counts,
+    treatment = mtd$Treatment,
+    karyotype = mtd$Karyotype
+  )
+  
+  summary_df <- plot_df %>% 
+    group_by(treatment, karyotype) %>% 
+    summarise(
+      mean_expression = mean(expression)
+    )
+  
+  p <- ggplot(plot_df, aes(x = treatment, y = expression, group = karyotype, color = karyotype)) +
+    geom_line(data = summary_df,
+              aes(x = treatment, y = mean_expression),
+              size = 3) +
+    scale_color_manual(values = c("46XX" = "lightblue", "45XO" = "red")) +
+    labs(title = paste("Average Expression of", hgnc),
+         x = "Treatment",
+         y = "Normalized Expression")
+  print(p)
+}
+```
+
+```{r}
+pdf("heatmap_endmt_effector.pdf")
+heatm(endmt_eff, "Heatmap of ENDMT Effector Genes")
+dev.off()
+```
+
+## Examining the relationship between TIMP1 and TIMP3
+```{r}
+if(Phase == "EC1" & ctrl_only=="yes"){
+## A) Map Ensembl -> SYMBOL and find TIMP1/TIMP3 rows
+suppressPackageStartupMessages({
+  library(org.Hs.eg.db)
+  library(AnnotationDbi)
+})
+
+# normalize counts
+vsd <- vst(dds, blind = FALSE)
+mat_vsd <- assay(vsd)  # genes x samples
+
+corr <- cor(t(mat_vsd))
+corr["ENSG00000102265","ENSG00000100234"]
+
+## B) TIMP1–TIMP3 interaction within CONTROL samples only
+
+timp1 <- mat_vsd["ENSG00000102265",]
+timp3 <- mat_vsd["ENSG00000100234",]
+
+ct <- (cor.test(timp1, timp3, method = "spearman"))
+print(ct)
+
+df_ctrl <- data.frame(
+  TIMP1_vsd = as.numeric(timp1),
+  TIMP3_vsd = as.numeric(timp3),
+  Karyotype = droplevels(mtd[ctrl_samples, "Karyotype"])
+)
+
+rho_lab <- paste0("Spearman \u03C1 = ", round(ct$estimate, 3),
+                  "\np = ", signif(ct$p.value, 3))
+
+p_ctrl <- ggplot(df_ctrl, aes(TIMP1_vsd, TIMP3_vsd, shape = Karyotype)) +
+  geom_point(size = 3, alpha = 0.9) +
+  geom_smooth(method = "lm", se = FALSE, linetype = "dashed") +
+  labs(title = "TIMP1 vs TIMP3 in EC Controls",
+       subtitle = "VST expression; dashed line = linear fit",
+       x = "TIMP1 (VST)", y = "TIMP3 (VST)") +
+  annotate("text", x = Inf, y = -Inf, hjust = 1.05, vjust = -0.8, label = rho_lab) +
+  theme_bw(base_size = 12)
+
+print(p_ctrl)
+
+## C) Locate MMP2 and MMP9 rows (reuse mapping already loaded)
+# If you already created 'symbol_by_ens', 'ens_ids', keep using them
+if (!exists("symbol_by_ens")) {
+  suppressPackageStartupMessages({ library(org.Hs.eg.db); library(AnnotationDbi) })
+  ens_ids <- rownames(mat_vsd)
+  map <- AnnotationDbi::select(org.Hs.eg.db, keys = ens_ids, keytype = "ENSEMBL", columns = "SYMBOL")
+  symbol_by_ens <- setNames(map$SYMBOL, map$ENSEMBL)
+}
+
+pick_best_ensembl_for_symbol <- function(symbol, ens_ids, symbol_by_ens, mtd, mat) {
+  cands <- intersect(names(symbol_by_ens)[symbol_by_ens == symbol], ens_ids)
+  if (length(cands) == 0) return(NA_character_)
+  ctrl_samples <- rownames(mtd)[mtd$Treatment == "Control"]
+  means <- vapply(cands, function(e) mean(mat[e, ctrl_samples, drop = TRUE], na.rm = TRUE), numeric(1))
+  cands[which.max(means)]
+}
+
+ens_MMP2 <- pick_best_ensembl_for_symbol("MMP2", ens_ids, symbol_by_ens, mtd, mat_vsd)
+ens_MMP9 <- pick_best_ensembl_for_symbol("MMP9", ens_ids, symbol_by_ens, mtd, mat_vsd)
+
+cat("\n[Map] Chosen Ensembl IDs:\n  MMP2 -> ", ens_MMP2, " (", symbol_by_ens[ens_MMP2], ")\n",
+    " MMP9 -> ", ens_MMP9, " (", symbol_by_ens[ens_MMP9], ")\n", sep = "")
+
+if (any(is.na(c(ens_TIMP1, ens_TIMP3, ens_MMP2, ens_MMP9)))) {
+  stop("One or more of TIMP1, TIMP3, MMP2, MMP9 not found in your matrix after mapping.")
+}
+
+## D) Correlation and partial correlation by condition
+suppressPackageStartupMessages(library(ppcor))
+
+get_corrs <- function(sample_idx, mat, ids) {
+  smps <- rownames(mtd)[sample_idx]
+  X <- cbind(
+    TIMP1 = mat[ids["T1"], smps, drop = TRUE],
+    TIMP3 = mat[ids["T3"], smps, drop = TRUE],
+    MMP2  = mat[ids["M2"], smps, drop = TRUE],
+    MMP9  = mat[ids["M9"], smps, drop = TRUE]
+  )
+  list(
+    spearman = cor(X, method = "spearman"),
+    pcor_T1_T3_given_M = ppcor::pcor.test(X[,"TIMP1"], X[,"TIMP3"], X[,c("MMP2","MMP9")]),
+    pcor_M2_M9_given_T = ppcor::pcor.test(X[,"MMP2"],  X[,"MMP9"],  X[,c("TIMP1","TIMP3")])
+  )
+}
+
+ids <- c(T1 = ens_TIMP1, T3 = ens_TIMP3, M2 = ens_MMP2, M9 = ens_MMP9)
+
+ctrl_idx <- mtd$Treatment == "Control"
+tgf_idx  <- mtd$Treatment == "TGF"
+
+ctrl_corrs <- get_corrs(ctrl_idx, mat_vsd, ids)
+tgf_corrs  <- get_corrs(tgf_idx,  mat_vsd, ids)
+
+cat("\n=== CONTROL: Spearman matrix (TIMP1, TIMP3, MMP2, MMP9) ===\n"); print(round(ctrl_corrs$spearman, 3))
+cat("\nCONTROL: partial cor(TIMP1,TIMP3 | MMP2+MMP9) => r = ",
+    round(ctrl_corrs$pcor_T1_T3_given_M$estimate, 3), ", p = ",
+    signif(ctrl_corrs$pcor_T1_T3_given_M$p.value, 3), "\n", sep = "")
+
+cat("CONTROL: partial cor(MMP2,MMP9 | TIMP1+TIMP3) => r = ",
+    round(ctrl_corrs$pcor_M2_M9_given_T$estimate, 3), ", p = ",
+    signif(ctrl_corrs$pcor_M2_M9_given_T$p.value, 3), "\n\n", sep = "")
+
+cat("=== TGF-β: Spearman matrix ===\n"); print(round(tgf_corrs$spearman, 3))
+cat("\nTGF-β: partial cor(TIMP1,TIMP3 | MMP2+MMP9) => r = ",
+    round(tgf_corrs$pcor_T1_T3_given_M$estimate, 3), ", p = ",
+    signif(tgf_corrs$pcor_T1_T3_given_M$p.value, 3), "\n", sep = "")
+
+cat("TGF-β: partial cor(MMP2,MMP9 | TIMP1+TIMP3) => r = ",
+    round(tgf_corrs$pcor_M2_M9_given_T$estimate, 3), ", p = ",
+    signif(tgf_corrs$pcor_M2_M9_given_T$p.value, 3), "\n", sep = "")
+
+## E) TIMP–MMP balance score (per sample) and comparisons
+
+# Compute indices
+TIMP_index <- colMeans(rbind(mat_vsd[ens_TIMP1, ], mat_vsd[ens_TIMP3, ]))
+MMP_index  <- colMeans(rbind(mat_vsd[ens_MMP2, ],  mat_vsd[ens_MMP9, ]))
+Balance    <- TIMP_index - MMP_index
+
+df_bal <- data.frame(
+  sample    = names(TIMP_index),
+  Karyotype = mtd$Karyotype[match(names(TIMP_index), rownames(mtd))],
+  Treatment = mtd$Treatment[match(names(TIMP_index), rownames(mtd))],
+  TIMP_index = as.numeric(TIMP_index),
+  MMP_index  = as.numeric(MMP_index),
+  Balance    = as.numeric(Balance)
+)
+
+# 1) Scatter of TIMP vs MMP with 1:1 line (visual balance)
+p_sc <- ggplot(df_bal, aes(TIMP_index, MMP_index, shape = Karyotype, linetype = Treatment)) +
+  geom_point(size = 3, alpha = 0.9) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dotted") +
+  labs(title = "TIMP vs MMP indices",
+       subtitle = "Dotted line = equal TIMP and MMP (Balance = 0)",
+       x = "TIMP_index = mean(VST[TIMP1,TIMP3])",
+       y = "MMP_index = mean(VST[MMP2,MMP9])") +
+  theme_bw(base_size = 12)
+
+print(p_sc)
+
+# 2) Balance by group (higher = more inhibitory tilt)
+p_box <- ggplot(df_bal, aes(Karyotype, Balance, fill = Treatment)) +
+  geom_boxplot(alpha = 0.6, outlier.shape = NA) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.1, dodge.width = 0.6), size = 2) +
+  labs(title = "TIMP–MMP Balance by Karyotype and Treatment",
+       y = "Balance = TIMP_index - MMP_index") +
+  theme_bw(base_size = 12)
+
+print(p_box)
+
+# 3) Simple stats (non-parametric due to small n)
+wilcox_by_treatment <- by(df_bal$Balance, df_bal$Treatment, function(b) {
+  g <- df_bal$Karyotype[df_bal$Treatment == unique(df_bal$Treatment)[1]]
+  # recompute properly within each split:
+  NULL
+})
+# Two quick tests:
+ctrl_bal <- subset(df_bal, Treatment == "Control")
+tgf_bal  <- subset(df_bal, Treatment == "TGF")
+
+if (length(unique(ctrl_bal$Karyotype)) == 2 && all(table(ctrl_bal$Karyotype) >= 2)) {
+  cat("\nCONTROL: Wilcoxon (Balance ~ Karyotype)\n")
+  print(wilcox.test(Balance ~ Karyotype, data = ctrl_bal, exact = FALSE))
+}
+if (length(unique(tgf_bal$Karyotype)) == 2 && all(table(tgf_bal$Karyotype) >= 2)) {
+  cat("\nTGF-β: Wilcoxon (Balance ~ Karyotype)\n")
+  print(wilcox.test(Balance ~ Karyotype, data = tgf_bal, exact = FALSE))
+}
+}
+```
+
+# Assessing Concordance Between RNA-seq and QPCR
+
+```{r}
+if(Phase == "EC1" & ctrl_only=="yes"){
+  library(DescTools)
+# load data
+# ACTA2_0  QPCR lfc RNA-seq lfc
+# CD31
+# COL1A2 etc
+  qpcr_genes <- c("ACTA2", "PECAM1", "COL1A2", "ICAM1", "SNAI1", "SDC4", "VWF")
+# check if which genes are included in RNA-seq set
+  rna_seq <- result_all_chr[result_all_chr$hgnc_symbol %in% qpcr_genes,]
+  rna_seq$qpcr_lfc <- c(1.792, 0.5671, 0.1256, -0.06487, -0.7545, 0.7249, -0.02334) #switching signs since rna-seq data has 45xo as numerator and qpcr has 46xx as numerator
+  ccc <- CCC(rna_seq$log2FoldChange, rna_seq$qpcr_lfc)
+  ccc[["rho.c"]]
+}
+```
+
+```{r webgestalt-export-signedP}
+## Signed p-value ranking for WebGestalt GSEA: sign(log2FC) × -log10(pvalue)
+ranked_sp <- data.frame(
+  symbol = result_all_chr$hgnc_symbol,
+  rank   = sign(result_all_chr$log2FoldChange) * -log10(result_all_chr$pvalue)
+)
+
+# Remove unmapped genes (blank or ENSG IDs), NAs/Inf, and duplicates
+ranked_sp <- ranked_sp[!is.na(ranked_sp$symbol) & ranked_sp$symbol != "" & !grepl("^ENSG", ranked_sp$symbol), ]
+ranked_sp <- ranked_sp[!is.na(ranked_sp$rank) & is.finite(ranked_sp$rank), ]
+ranked_sp <- ranked_sp[!duplicated(ranked_sp$symbol), ]
+
+# Sort descending
+ranked_sp <- ranked_sp[order(-ranked_sp$rank), ]
+
+# Export .rnk file
+write.table(ranked_sp, glue("GSEA_{suffix}_ranked_signedP.rnk"),
+            sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+cat("Signed-P ranked list:", nrow(ranked_sp), "genes\n")
+```
+
+```{r webgestalt-export-lfc}
+## Log2FC ranking for WebGestalt GSEA
+ranked_lfc <- data.frame(
+  symbol = result_all_chr$hgnc_symbol,
+  rank   = result_all_chr$log2FoldChange
+)
+
+# Remove unmapped genes (blank or ENSG IDs), NAs/Inf, and duplicates
+ranked_lfc <- ranked_lfc[!is.na(ranked_lfc$symbol) & ranked_lfc$symbol != "" & !grepl("^ENSG", ranked_lfc$symbol), ]
+ranked_lfc <- ranked_lfc[!is.na(ranked_lfc$rank) & is.finite(ranked_lfc$rank), ]
+ranked_lfc <- ranked_lfc[!duplicated(ranked_lfc$symbol), ]
+
+# Sort descending
+ranked_lfc <- ranked_lfc[order(-ranked_lfc$rank), ]
+
+# Export .rnk file
+write.table(ranked_lfc, glue("GSEA_{suffix}_ranked_log2FC.rnk"),
+            sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+cat("Log2FC ranked list:", nrow(ranked_lfc), "genes\n")
+```

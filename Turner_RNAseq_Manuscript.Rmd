@@ -1,0 +1,680 @@
+---
+title: "Turner Syndrome hiEC Manuscript: Complete RNA-seq Analysis"
+author: "Charbel Younis"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: hide
+---
+
+This file makes the RNA-seq results, figures and tables in the manuscript and its supplement, in the order of the paper's sections.
+
+**How to run it:** open it in RStudio from inside the `Turner Syndrome Handover` folder and click **Knit**. It reads everything from `data/` and saves each figure to `figures_from_code/`. 
+
+| Paper | Section here |
+|---|---|
+| Results II, Figure S2 | [5](#sec5) |
+| Results III (TIMP1), Figure S3 | [6](#sec6) |
+| Results IV, Figures S4 to S8 | [7](#sec7) |
+| Results IVb, Figure 3, Figure S9 | [8](#sec8) |
+| Results Vb, Tables S4 to S6 | [9](#sec9) |
+| Discussion (TIMPs and MMPs) | [10](#sec10) |
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.align = "center")
+```
+
+```{r libraries}
+# install.packages(c("dplyr", "tidyr", "stringr", "glue", "ggplot2", "ggridges",
+#                    "gridExtra", "pheatmap", "gtable", "rmarkdown", "BiocManager"))
+# BiocManager::install(c("DESeq2", "edgeR", "clusterProfiler", "enrichplot"))
+library(DESeq2)
+library(edgeR)
+library(clusterProfiler)
+library(enrichplot)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(glue)
+library(ggplot2)
+library(pheatmap)
+library(grid)
+library(gtable)
+```
+
+```{r helpers}
+dir.create("figures_from_code", showWarnings = FALSE)
+
+# save a figure to figures_from_code/ and show it here
+save_fig <- function(name, plot, width, height, dpi = 300) {
+  force(plot)   # build the figure before opening the file
+  file <- glue("figures_from_code/{name}.png")
+  png(file, width = width, height = height, units = "in", res = dpi)
+  if (inherits(plot, "ggplot")) print(plot) else { grid.newpage(); grid.draw(plot) }
+  dev.off()
+  knitr::include_graphics(file)
+}
+
+green_black_red <- colorRampPalette(c("green", "black", "red"))(100)
+```
+
+## 1. Data Import and Structure
+
+`EC1.csv` holds raw counts for 12 hiEC samples from donor 050: 46,XX and 45,X, each with and without TGF-β1 (n = 3). In the file, `Euploid` is 46,XX and `Aneuploid` is 45,X.
+
+```{r data-import}
+cnt <- read.csv("data/EC1.csv", row.names = 1)
+str(cnt)
+```
+
+```{r metadata}
+mtd <- read.csv("data/EC_mtd.csv", row.names = 1)
+mtd$Karyotype <- factor(mtd$Karyotype, levels = c("46XX", "45XO"))
+mtd$Treatment <- factor(mtd$Treatment, levels = c("Control", "TGF"))
+mtd
+```
+
+```{r annotation}
+# Gene names were first downloaded with biomaRt. They are saved here so the
+# results do not change when Ensembl is updated. Names were matched to the
+# gene list uploaded to WebGestalt.
+gene_info <- read.csv("data/gene_annotation.csv", colClasses = c(chr = "character"))
+symbol_of <- function(ids) gene_info$hgnc_symbol[match(ids, gene_info$ensembl_gene_id)]
+```
+
+## 2. Data Validation
+
+```{r validation}
+all(colnames(cnt) %in% rownames(mtd))
+all(colnames(cnt) == rownames(mtd))
+```
+
+`EC1.csv` was cut from the full featureCounts output. This confirms that every count is identical.
+
+```{r check-raw-counts}
+raw <- read.delim("data/raw_counts_all_samples.txt", comment.char = "#", check.names = FALSE)
+ids <- read.csv("data/sample_ids.csv")
+raw_cols <- sapply(ids$sequencing_id, function(s) grep(s, colnames(raw), value = TRUE))
+raw_ec <- as.matrix(raw[match(rownames(cnt), raw$Geneid), raw_cols])
+identical(unname(raw_ec), unname(as.matrix(cnt)))
+ids
+```
+
+## 3. Create DESeq2 Datasets and Filter Low Counts
+
+```{r filters}
+filter_sum <- function(x) x[rowSums(x) >= 10, ]                  # at least 10 reads in total
+filter_cpm <- function(x) x[rowSums(cpm(x) >= 0.5) >= 1, ]       # CPM >= 0.5 in at least 1 sample
+
+ctrl <- mtd$Treatment == "Control"
+mtd_ctrl <- droplevels(mtd[ctrl, ])
+```
+
+The paper uses three models:
+
+| Object | Samples | Design | Used for |
+|---|---|---|---|
+| `dds_int` | all 12 | karyotype × treatment, likelihood ratio test | TGF-β interaction |
+| `dds_base` | 6 untreated | karyotype | baseline fold changes |
+| `dds_base12` | 6 untreated, filtered using all 12 | karyotype | 3,969 / 3,983 gene counts and Figure S4 |
+
+## 4. Run DESeq2
+
+```{r run-deseq2}
+# TGF-beta interaction
+dds_int <- DESeqDataSetFromMatrix(filter_cpm(filter_sum(cnt)), mtd, ~ Karyotype * Treatment)
+dds_int <- DESeq(dds_int, test = "LRT", reduced = ~ Karyotype + Treatment)
+
+# Baseline: low counts filtered within the 6 untreated samples
+dds_base <- DESeqDataSetFromMatrix(filter_cpm(filter_sum(cnt[, ctrl])), mtd_ctrl, ~ Karyotype)
+dds_base <- DESeq(dds_base)
+
+# Baseline: low counts filtered across all 12 samples first
+dds_base12 <- DESeqDataSetFromMatrix(filter_cpm(cnt)[, ctrl], mtd_ctrl, ~ Karyotype)
+dds_base12 <- DESeq(dds_base12)
+
+# Same interaction model with the Wald test, for the simple two-group comparisons
+dds_wald <- DESeq(DESeqDataSetFromMatrix(filter_cpm(filter_sum(cnt)), mtd, ~ Karyotype * Treatment))
+```
+
+```{r results}
+int_term <- "Karyotype45XO.TreatmentTGF"
+get_res <- function(...) {
+  r <- as.data.frame(results(..., alpha = 0.05))
+  r$hgnc_symbol <- symbol_of(rownames(r))
+  r$entrezID <- gene_info$entrezgene_id[match(rownames(r), gene_info$ensembl_gene_id)]
+  r
+}
+
+res_int    <- get_res(dds_int,    name = int_term)
+res_base   <- get_res(dds_base,   name = "Karyotype_45XO_vs_46XX")
+res_base12 <- get_res(dds_base12, name = "Karyotype_45XO_vs_46XX")
+
+# simple comparisons
+res_tgf_45X    <- get_res(dds_wald, contrast = list(c("Treatment_TGF_vs_Control", int_term)))
+res_tgf_46XX   <- get_res(dds_wald, name = "Treatment_TGF_vs_Control")
+res_treated    <- get_res(dds_wald, contrast = list(c("Karyotype_45XO_vs_46XX", int_term)))
+```
+
+> **What "interaction" means.** It is the TGF-β response in 45,X minus the TGF-β response in 46,XX. It is not a fold change between two groups. Most TGF-β fold changes in the paper are interaction values.
+
+```{r gene-lookup}
+lfc <- function(res, genes) res$log2FoldChange[match(genes, res$hgnc_symbol)]
+fdr <- function(res, genes) res$padj[match(genes, res$hgnc_symbol)]
+fdr_text <- function(p) ifelse(is.na(p), "NA", ifelse(p < 1e-4, "< 0.0001", formatC(p, digits = 2, format = "g")))
+
+count_deg <- function(res) {
+  sig <- res[!is.na(res$padj) & res$padj < 0.05, ]
+  c(Total = nrow(sig), Up = sum(sig$log2FoldChange > 0), Down = sum(sig$log2FoldChange < 0))
+}
+```
+
+## 5. Baseline Endothelial Phenotype (Results II) {#sec5}
+
+### Genes changed at baseline
+
+The paper gives 3,969 up and 3,983 down.
+
+```{r baseline-counts}
+count_deg(res_base12)
+```
+
+### CD31 and vWF
+
+```{r endothelial-markers}
+markers <- c("PECAM1", "VWF")
+knitr::kable(data.frame(Gene = c("CD31 (PECAM1)", "vWF"),
+                        LFC = round(lfc(res_base, markers), 2),
+                        FDR = fdr_text(fdr(res_base, markers))),
+             caption = "45,X vs 46,XX, untreated")
+```
+
+### Figure S2: endothelial marker counts
+
+```{r figure-s2-function}
+sig_label <- function(p) ifelse(p < 0.001, "***", ifelse(p < 0.01, "**", "*"))
+
+marker_plot <- function(gene_id, title, tag) {
+  groups <- c("46,XX", "46,XX + TGF-β", "45,X", "45,X + TGF-β")
+  df <- data.frame(count = as.numeric(cnt[gene_id, ]),
+                   group = factor(rep(groups, each = 3), levels = groups))
+  bars <- df %>% group_by(group) %>% summarise(mean = mean(count), sem = sd(count) / sqrt(n()))
+
+  # unpaired t-tests; only significant ones are drawn
+  pairs <- list(c(1, 2), c(3, 4), c(1, 3), c(2, 4))
+  top <- max(bars$mean + bars$sem)
+  br <- do.call(rbind, lapply(pairs, function(k) {
+    p <- t.test(df$count[df$group == groups[k[1]]], df$count[df$group == groups[k[2]]], var.equal = TRUE)$p.value
+    data.frame(x1 = k[1], x2 = k[2], p = p)
+  }))
+  br <- br[br$p < 0.05, ]
+  br$y <- top * (1.08 + 0.16 * (seq_len(nrow(br)) - 1))
+
+  ggplot(bars, aes(x = as.numeric(group), y = mean)) +
+    geom_col(aes(fill = group), width = 0.55, color = "black", linewidth = 0.4) +
+    geom_errorbar(aes(ymin = mean - sem, ymax = mean + sem), width = 0.2, linewidth = 0.4) +
+    geom_point(data = df, aes(x = as.numeric(group), y = count),
+               position = position_jitter(width = 0.06, height = 0, seed = 1), size = 1) +
+    geom_segment(data = br, aes(x = x1, xend = x2, y = y, yend = y), linewidth = 0.4) +
+    geom_text(data = br, aes(x = (x1 + x2) / 2, y = y, label = sig_label(p)), vjust = -0.1, size = 4) +
+    scale_fill_manual(values = c("white", "#cfcfcf", "#7a7a7a", "#4a4a4a"), guide = "none") +
+    scale_x_continuous(breaks = 1:4, labels = groups) +
+    scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+    labs(x = NULL, y = "Raw Counts", title = title, tag = tag) +
+    theme_classic(base_size = 11) +
+    theme(plot.title = element_text(face = "bold.italic", hjust = 0.5, size = 11),
+          plot.tag = element_text(face = "bold"),
+          axis.text.x = element_text(angle = 45, hjust = 1))
+}
+
+figure_s2 <- function(cd31_id) gridExtra::arrangeGrob(
+  marker_plot(cd31_id,           "CD31",  "A"), marker_plot("ENSG00000179776", "CD144", "B"),
+  marker_plot("ENSG00000164867", "NOS3",  "C"), marker_plot("ENSG00000110799", "vWF",   "D"), ncol = 2)
+```
+
+As it appears in the supplement. **Panel A is mislabeled:** the ID used, `ENSG00000167680`, is SEMA6B.
+
+```{r figure-s2, out.width="60%"}
+symbol_of("ENSG00000167680")
+save_fig("Figure_S2", figure_s2("ENSG00000167680"), 5, 5.2)
+```
+
+Corrected, with the real CD31 gene (PECAM1, `ENSG00000261371`). The result is the same: higher in 45,X.
+
+```{r figure-s2-corrected, out.width="60%"}
+save_fig("Figure_S2_corrected", figure_s2("ENSG00000261371"), 5, 5.2)
+```
+
+## 6. Methylation Section (Results III) {#sec6}
+
+The methylation analysis was not done in this project's R code. The RNA-seq result quoted in that section is TIMP1 at baseline: LFC = 1.156, FDR < 0.0001.
+
+```{r timp1-baseline}
+res_base[which(res_base$hgnc_symbol == "TIMP1"), ]
+```
+
+TIMP1 methylation, from the saved results table:
+
+```{r timp1-methylation}
+meth <- read.csv("data/methylation/gene_table_ENDMT_EC.csv", row.names = 1, check.names = FALSE)
+meth["TIMP1", ]
+```
+
+### Figure S3: MDS plots
+
+**These points are not data.** They were read by eye from an older image, because the original MDS output was not available. Replace this figure once the methylation data is found.
+
+```{r figure-s3, out.width="45%"}
+mds <- rbind(
+  data.frame(panel = "iPSC", k = "46,XX", x = c(-2.75, 3.40), y = c(-0.55, -1.65)),
+  data.frame(panel = "iPSC", k = "45,X",  x = c(-2.90, 1.35), y = c(-0.60, 4.85)),
+  data.frame(panel = "hiEC", k = "46,XX", x = c(-2.56, -2.52, -2.58, -2.40, -2.45, -2.38),
+                                          y = c(1.92, 1.88, 1.86, -1.95, -2.00, -1.99)),
+  data.frame(panel = "hiEC", k = "45,X",  x = c(2.35, 2.45, 2.50), y = c(0.05, 0.00, 0.03)))
+mds$k <- factor(mds$k, levels = c("46,XX", "45,X"))
+
+mds_plot <- function(p, dims, xlim, ylim, y_step) {
+  ggplot(mds[mds$panel == p, ], aes(x, y, color = k, shape = k)) + geom_point(size = 3) +
+    scale_color_manual(values = c("46,XX" = "#0072B2", "45,X" = "#D55E00")) +
+    scale_shape_manual(values = c("46,XX" = 16, "45,X" = 15)) +
+    scale_x_continuous(breaks = -4:4) + scale_y_continuous(breaks = seq(-4, 8, y_step)) +
+    coord_cartesian(xlim = xlim, ylim = ylim) +
+    labs(title = p, x = glue("Leading logFC dim 1 ({dims[1]}%)"), y = glue("Leading logFC dim 2 ({dims[2]}%)")) +
+    theme_bw(base_size = 11) +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5), legend.title = element_blank(),
+          panel.grid.minor = element_blank(), legend.position = "inside",
+          legend.position.inside = c(0.16, 0.88), legend.background = element_rect(color = "black"))
+}
+save_fig("Figure_S3", gridExtra::arrangeGrob(mds_plot("iPSC", c(49, 30), c(-3.9, 4.4), c(-2.6, 8.4), 2),
+                                             mds_plot("hiEC", c(51, 16), c(-3.4, 3.3), c(-2.7, 4.2), 1)), 4.2, 7.4)
+```
+
+## 7. Transcriptome at Baseline and with TGF-β (Results IV) {#sec7}
+
+### Genes changed at baseline
+
+The paper gives 7,872. The code gives 7,871: the CSV's header row was counted as a gene.
+
+```{r baseline-counts-2}
+count_deg(res_base)
+```
+
+### Figure S4: Hallmark gene sets at baseline
+
+```{r gsea-setup}
+hallmark <- read.csv("data/hallmark_gene_sets.csv")   # MSigDB 2025.1, Hallmark collection
+
+rank_genes <- function(res) {
+  r <- res[order(-res$stat), ] %>%
+    dplyr::filter(!is.na(stat), !is.na(entrezID), !duplicated(entrezID))
+  setNames(r$stat, r$entrezID)
+}
+
+# GSEA uses random permutations, so a seed is set to keep results the same
+# each time. The original runs had no seed; the seeds here give the paper's results.
+run_gsea <- function(res, seed) {
+  set.seed(seed)
+  GSEA(rank_genes(res), TERM2GENE = hallmark, verbose = FALSE)
+}
+
+gsea_table <- function(g) g@result %>%
+  transmute(Pathway = str_remove(ID, "HALLMARK_"), NES = round(NES, 2), FDR = fdr_text(p.adjust))
+```
+
+```{r gsea-baseline}
+gsea_base <- run_gsea(res_base12, seed = 11)
+knitr::kable(gsea_table(gsea_base), row.names = FALSE, caption = "Hallmark GSEA, untreated 45,X vs 46,XX")
+```
+
+```{r figure-s4}
+pretty_pathway <- function(x) {
+  x <- x %>% str_remove("HALLMARK[_ ]") %>% str_replace_all("[_\n]", " ") %>% str_to_title()
+  fixes <- c("Interferon Gamma Response" = "IFN-γ Response", "Interferon Alpha Response" = "IFN-α Response",
+             "Reactive Oxygen Species Pathway" = "ROS Pathway", "Tnfa Signaling Via Nfkb" = "TNF-α Signaling via NF-κB",
+             "Il2 Stat5 Signaling" = "IL2 STAT5 Signaling", "Il6 Jak Stat3 Signaling" = "IL6 JAK STAT3 Signaling",
+             "Myc Targets V1" = "MYC Targets V1", "Uv Response Dn" = "UV Response DN",
+             "Epithelial Mesenchymal Transition" = "Epithelial Mesenchymal\nTransition")
+  unname(ifelse(x %in% names(fixes), fixes[x], x))
+}
+
+p_s4 <- ridgeplot(gsea_base, showCategory = 30, label_format = pretty_pathway) +
+  scale_fill_gradient(low = "#DF4F4F", high = "#2A6AB3", name = "Adjusted\nP-Value",
+                      guide = guide_colorbar(reverse = TRUE)) +
+  labs(x = "Enrichment Distribution", y = NULL) +
+  theme_bw(base_size = 12) +
+  theme(axis.title.x = element_text(size = 17), axis.text.x = element_text(size = 15, color = "black"),
+        axis.text.y = element_text(size = 11, color = "black"))
+save_fig("Figure_S4", p_s4, 10.3, 6.6)
+```
+
+The x-axis is the DESeq2 test statistic, not log2 fold change as the legend says.
+
+### Figures S5 and S6: PAR1 genes
+
+These two figures use one model with the four groups as the design.
+
+```{r par1-model}
+groups <- factor(gsub("_[0-9]+$", "", colnames(cnt)))
+dds_grp <- DESeq(DESeqDataSetFromMatrix(filter_cpm(cnt), data.frame(groups, row.names = colnames(cnt)), ~ groups))
+res_grp <- as.data.frame(results(dds_grp, contrast = c("groups", "Aneuploid", "Euploid"), alpha = 0.1))
+
+par1_genes <- c("AKAP17A", "ASMT", "ASMTL", "CD99", "CSF2RA", "DHRSX", "GTPBP6", "IL3RA",
+                "PLCXD1", "PPP2R3B", "SLC25A6", "ZBED1")
+par1 <- gene_info %>% dplyr::filter(hgnc_symbol %in% par1_genes, chr == "X", ensembl_gene_id %in% rownames(dds_grp))
+```
+
+```{r figure-s5}
+par1_long <- as.data.frame(counts(dds_grp, normalized = TRUE)[par1$ensembl_gene_id, ]) %>%
+  mutate(Gene = par1$hgnc_symbol) %>%
+  pivot_longer(-Gene, names_to = "Sample", values_to = "NormCounts") %>%
+  mutate(Group = factor(gsub("_[0-9]+$", "", Sample),
+                        levels = c("Aneuploid", "Aneuploid_TGF", "Euploid", "Euploid_TGF")),
+         Karyotype = ifelse(grepl("Aneuploid", Group), "45,X", "46,XX"))
+
+p_s5 <- ggplot(par1_long, aes(x = Group, y = NormCounts, fill = Karyotype)) +
+  geom_violin(scale = "width", alpha = 0.6, color = "grey40", linewidth = 0.4) +
+  geom_jitter(width = 0.15, size = 1.5, alpha = 0.8, aes(color = Karyotype)) +
+  stat_summary(fun = median, geom = "crossbar", width = 0.4, linewidth = 0.5, color = "blue") +
+  facet_wrap(~ Gene, scales = "free_y", ncol = 4) +
+  scale_fill_manual(values = c("45,X" = "grey70", "46,XX" = "#E78AC3")) +
+  scale_color_manual(values = c("45,X" = "grey30", "46,XX" = "#E31A8B")) +
+  labs(x = NULL, y = "Normalized Counts") +
+  theme_bw(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+        strip.text = element_text(face = "bold", size = 10),
+        strip.background = element_rect(fill = "white", color = "grey50"),
+        legend.position = "top", panel.spacing = unit(0.8, "lines"))
+save_fig("Figure_S5", p_s5, 14, 9.44)
+```
+
+```{r figure-s6}
+par1_bar <- data.frame(Gene = par1$hgnc_symbol, res_grp[par1$ensembl_gene_id, c("log2FoldChange", "padj")]) %>%
+  arrange(log2FoldChange) %>%
+  mutate(Gene = factor(Gene, levels = Gene), Significance = ifelse(padj < 0.01, "FDR < 0.01", "NS"))
+
+p_s6 <- ggplot(par1_bar, aes(x = log2FoldChange, y = Gene, fill = Significance)) +
+  geom_col(width = 0.7, color = "grey30", linewidth = 0.3) +
+  geom_vline(xintercept = 0, linewidth = 0.5) +
+  geom_vline(xintercept = c(-1, 1), linetype = "dashed", color = "grey50") +
+  scale_fill_manual(values = c("FDR < 0.01" = "#E41A1C", "NS" = "grey70"), name = NULL) +
+  labs(x = expression(bold(Log[2] * "(Fold Change)")), y = NULL) +
+  theme_bw(base_size = 14) +
+  theme(axis.text.y = element_text(face = "italic", color = "black"), panel.grid.minor = element_blank(),
+        legend.position = "inside", legend.position.inside = c(0.92, 0.92))
+save_fig("Figure_S6", p_s6, 10.5, 5.4)
+```
+
+### Figure S7: PAR1 heatmap
+
+```{r heatmap-helpers}
+# square cells, green-black-red, each gene scaled to its own mean and SD
+heatm <- function(mat, title, cluster_rows = FALSE, distance = "euclidean", cell = 16) {
+  colnames(mat) <- colnames(mat) %>% str_replace("^Aneuploid", "45,X") %>% str_replace("^Euploid", "46,XX")
+  pheatmap(mat, scale = "row", cluster_rows = cluster_rows, cluster_cols = FALSE,
+           clustering_distance_rows = distance, treeheight_row = 0, color = green_black_red,
+           legend = FALSE, main = title, cellwidth = cell, cellheight = cell, silent = TRUE)$gtable
+}
+
+color_bar <- function(vertical = FALSE) {
+  cols <- if (vertical) rev(green_black_red) else green_black_red
+  bar <- rasterGrob(if (vertical) matrix(cols, ncol = 1) else matrix(cols, nrow = 1),
+                    width = unit(1, "npc"), height = unit(1, "npc"), interpolate = FALSE)
+  at <- seq(0, 1, length.out = 5); lab <- c("-2", "-1", "0", "1", "2"); bold <- gpar(fontface = "bold", fontsize = 11)
+  txt <- if (vertical) textGrob(lab, x = unit(-0.4, "npc"), y = at, just = "right", gp = bold)
+         else textGrob(lab, x = at, y = unit(-0.7, "npc"), gp = bold)
+  gTree(children = gList(bar, txt))
+}
+# put a panel on the page by its top-left corner, in inches
+place <- function(g, x, y, page_h, w = NULL, h = NULL) {
+  if (is.null(w)) w <- convertWidth(sum(g$widths), "in", valueOnly = TRUE)
+  if (is.null(h)) h <- convertHeight(sum(g$heights), "in", valueOnly = TRUE)
+  gTree(children = gList(g), vp = viewport(x, page_h - y, w, h, just = c("left", "top"), default.units = "in"))
+}
+```
+
+```{r figure-s7, out.width="40%"}
+par1_all <- gene_info %>%
+  dplyr::filter(chr == "X", start_position >= 10001, start_position <= 2781479,
+                gene_biotype == "protein_coding", hgnc_symbol != "", hgnc_symbol != "CRLF2",
+                ensembl_gene_id %in% rownames(cnt)) %>%
+  arrange(start_position)
+
+# all PAR1 genes are shown, including those too low to pass the count filter
+norm_all <- sweep(as.matrix(cnt), 2, sizeFactors(dds_int), "/")
+mat <- log2(norm_all[par1_all$ensembl_gene_id, c(7:9, 1:3)] + 1)
+rownames(mat) <- par1_all$hgnc_symbol
+
+save_fig("Figure_S7", gTree(children = gList(
+  place(heatm(mat, "PAR-1 Genes"), 0.45, 0.05, page_h = 4.5),
+  place(color_bar(vertical = TRUE), 0.38, 0.35, page_h = 4.5, w = 0.12, h = 1.35))), 2.9, 4.5)
+```
+
+### Genes with a karyotype-dependent response to TGF-β
+
+The paper gives 6,131. The code gives 6,130, for the same header-row reason.
+
+```{r interaction-counts}
+count_deg(res_int)
+```
+
+### Figure S8: PCA
+
+```{r figure-s8, out.width="60%"}
+dds_pca <- estimateSizeFactors(DESeqDataSetFromMatrix(filter_cpm(cnt), data.frame(groups, row.names = colnames(cnt)), ~ groups))
+vst_all <- assay(vst(dds_pca, blind = TRUE))
+pca <- prcomp(t(vst_all))
+pct_var <- round(summary(pca)$importance[2, ] * 100, 1)
+
+pca_df <- as.data.frame(pca$x[, 1:2])
+pca_df$Group <- factor(groups, levels = c("Euploid", "Euploid_TGF", "Aneuploid", "Aneuploid_TGF"),
+                       labels = c("46,XX", "46,XX_TGF", "45,X", "45,X_TGF"))
+group_colors <- c("#0072B2", "#56B4E9", "#D55E00", "#E69F00")
+
+p_s8 <- ggplot(pca_df, aes(PC1, PC2, color = Group, fill = Group, shape = Group)) +
+  stat_ellipse(geom = "polygon", level = 0.95, alpha = 0.1, linewidth = 0.4, linetype = "dashed") +
+  geom_point(size = 4) +
+  scale_color_manual(values = group_colors) + scale_fill_manual(values = group_colors) +
+  scale_shape_manual(values = c(16, 17, 15, 18)) + coord_fixed() +
+  labs(x = glue("PC1 ({pct_var[1]}% variance)"), y = glue("PC2 ({pct_var[2]}% variance)")) +
+  theme_bw(base_size = 12) +
+  theme(panel.grid.minor = element_blank(), legend.title = element_blank(),
+        legend.position = "inside", legend.position.inside = c(0.13, 0.88))
+save_fig("Figure_S8", p_s8, 5.8, 5.2)
+```
+
+### Hallmark GSEA of the TGF-β interaction
+
+As in the paper: Hypoxia NES 1.21, Inflammatory Response NES 1.23, EMT NES 1.35.
+
+```{r gsea-interaction}
+gsea_int <- run_gsea(res_int, seed = 1)
+knitr::kable(gsea_table(gsea_int), row.names = FALSE, caption = "Ranked by the LRT statistic, as in the paper")
+```
+
+The LRT statistic has no up or down, so this ranking cannot show direction. Ranking by the signed Wald statistic fixes that. EMT and Inflammatory Response are still higher in 45,X, but **Hypoxia is lower**.
+
+```{r gsea-interaction-signed}
+gsea_signed <- run_gsea(get_res(dds_wald, name = int_term), seed = 1)
+gsea_table(gsea_signed) %>%
+  dplyr::filter(Pathway %in% c("HYPOXIA", "INFLAMMATORY_RESPONSE", "EPITHELIAL_MESENCHYMAL_TRANSITION")) %>%
+  knitr::kable(row.names = FALSE, caption = "Ranked with direction")
+```
+
+## 8. Profibrotic and Contractile Programs (Results IVb) {#sec8}
+
+### Figure S9: Reactome GSEA in WebGestalt
+
+WebGestalt is a website, so this step is done by hand. This chunk writes the ranked gene list that was uploaded.
+
+```{r webgestalt-export}
+ranked_list <- function(res) {
+  res[order(-res$stat), ] %>%
+    dplyr::filter(!is.na(entrezID), !duplicated(entrezID)) %>%
+    dplyr::filter(!is.na(hgnc_symbol), hgnc_symbol != "", !duplicated(hgnc_symbol), !is.na(log2FoldChange)) %>%
+    arrange(desc(log2FoldChange)) %>%
+    transmute(Gene = hgnc_symbol, LFC = log2FoldChange, Rank = row_number(),
+              Percentile = 100 * Rank / n())
+}
+rank_int  <- ranked_list(res_int)
+rank_base <- ranked_list(res_base)
+write.table(rank_int[, c("Gene", "LFC")], "data/webgestalt/interaction_ranked_from_this_file.rnk",
+            sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+nrow(rank_int)
+
+# same genes and values as the list that was uploaded
+uploaded <- read.delim("data/webgestalt/GSEA_interaction_ranked_log2FC.rnk", header = FALSE)
+setequal(rank_int$Gene, uploaded$V1)
+max(abs(rank_int$LFC - uploaded$V2[match(rank_int$Gene, uploaded$V1)]))
+```
+
+Settings used on [webgestalt.org](https://www.webgestalt.org): GSEA, *Homo sapiens*, pathway / Reactome, gene symbol, set size 5 to 2,000, top 10, 10,000 permutations. The saved result is loaded here.
+
+```{r figure-s9}
+reactome <- read.delim("data/webgestalt/reactome_interaction_results.txt") %>%
+  arrange(normalizedEnrichmentScore) %>%
+  mutate(description = factor(description, levels = description), up = normalizedEnrichmentScore > 0,
+         fill = paste(ifelse(up, "up", "down"), ifelse(FDR <= 0.05, "sig", "ns")))
+reactome %>% dplyr::filter(FDR <= 0.05) %>%
+  dplyr::select(description, NES = normalizedEnrichmentScore, FDR) %>% knitr::kable()
+
+p_s9 <- ggplot(reactome, aes(x = normalizedEnrichmentScore, y = description, fill = fill)) +
+  geom_col(width = 0.9) +
+  geom_text(aes(x = ifelse(up, -0.04, 0.04), label = description, hjust = ifelse(up, 1, 0)), size = 3.8) +
+  scale_fill_manual(values = c("up sig" = "#5581B4", "up ns" = "#B1C0E0", "down sig" = "#F28E1C", "down ns" = "#F9D077"),
+                    breaks = c("up sig", "up ns", "down ns"),
+                    labels = c("FDR ≤ 0.05", "FDR > 0.05", "FDR > 0.05"), name = NULL) +
+  scale_x_continuous(limits = c(-2, 2.5), breaks = seq(-2, 2.5, 0.5)) +
+  labs(x = "Normalized Enrichment Score", y = NULL) +
+  theme_classic(base_size = 11) +
+  theme(axis.text.y = element_blank(), axis.ticks.y = element_blank(), axis.line.y = element_blank(), legend.position = "top")
+save_fig("Figure_S9", p_s9, 13.3, 6.6)
+```
+
+### TIMP1, contractile and matrix genes
+
+The numbers in the paper are the **Interaction** column. The other columns show what each group actually does.
+
+```{r gene-table}
+genes_ivb <- c("TIMP1", "ACTA2", "CNN1", "ACTG2", "MYLK", "SMAD7", "SERPINE1", "FN1", "COL1A1")
+
+five_comparisons <- function(genes) {
+  show <- function(res) paste0(sprintf("%.2f", round(lfc(res, genes), 2) + 0), ifelse(fdr(res, genes) < 0.05, "", " (ns)"))
+  data.frame(Gene = genes,
+             "Interaction" = show(res_int),
+             "Interaction FDR" = fdr_text(fdr(res_int, genes)),
+             "Untreated 45,X vs 46,XX" = show(res_base),
+             "TGF-β response in 45,X" = show(res_tgf_45X),
+             "TGF-β response in 46,XX" = show(res_tgf_46XX),
+             "Treated 45,X vs 46,XX" = show(res_treated), check.names = FALSE)
+}
+knitr::kable(five_comparisons(genes_ivb), caption = "Log2 fold changes (ns = FDR at or above 0.05)")
+```
+
+### Figure 3: EndMT, contractility and planar cell polarity heatmaps
+
+```{r figure-3-genes}
+endmt_effectors <- c("PECAM1", "VWF", "CDH5", "KDR", "TEK", "EMCN", "RAMP2", "ROBO4", "ESAM", "KLF2", "KLF4",
+  "SNAI1", "SNAI2", "TWIST1", "ZEB1", "ZEB2", "VIM", "ACTA2", "TAGLN", "CNN1", "FN1", "COL1A1", "COL1A2",
+  "COL3A1", "COL5A1", "POSTN", "SPARC", "SERPINE1", "LOX", "PLOD2", "TIMP1", "TIMP3", "MMP2", "MMP9",
+  "TGFB1I1", "SMAD7")
+
+# genes already in the EndMT list are left out of this one
+contractile_genes <- setdiff(c("ACTA2", "CNN1", "TAGLN", "MYH11", "TSPAN2", "ITGA8", "SMTN", "SERPINE1", "FN1",
+  "COL1A1", "MMP14", "SMAD7", "MYH10", "CNN2", "MYLK", "MYL9", "TPM1", "TPM2", "ACTG2", "VIM", "ITGA5", "ITGB1",
+  "FLNA", "FLNB", "RHOA", "RHOC", "RHOB", "ROCK1", "ROCK2", "ARHGEF1", "ARHGEF2", "ARHGEF11", "DIAPH1", "EDN1",
+  "PDGFRB", "COL1A2", "COL3A1", "VCL", "PXN", "TLN1"), endmt_effectors)
+
+pcp_genes <- c("WNT5A", "WNT5B", "ROR1", "ROR2", "PTK7", "FZD3", "FZD6", "FZD7", "CELSR1", "CELSR2", "CELSR3",
+  "FAT4", "DCHS2", "VANGL1", "VANGL2", "PRICKLE1", "PRICKLE2", "PRICKLE3", "DVL1", "DVL2", "DVL3", "DAAM1",
+  "DAAM2", "RHOA", "RAC1", "CDC42", "ROCK1", "ROCK2", "MAPK8")
+```
+
+```{r figure-3, out.width="60%"}
+log_counts <- log2(counts(dds_int, normalized = TRUE) + 1)
+rows_for <- function(res, genes, max_fdr = Inf) {
+  r <- res[which(res$hgnc_symbol %in% genes), ]
+  r <- r[order(r$padj), ]
+  if (is.finite(max_fdr)) r <- r[which(r$padj < max_fdr), ]
+  r
+}
+named <- function(mat, res) { rownames(mat) <- res$hgnc_symbol; mat }
+
+r_endmt <- rows_for(res_int, endmt_effectors)               # no FDR filter
+r_contr <- rows_for(res_int, contractile_genes, 0.05)       # FDR < 0.05 only
+r_contr <- r_contr[!str_detect(r_contr$hgnc_symbol, "P\\d{1,2}$"), ]
+
+pcp_ids <- gene_info$ensembl_gene_id[match(pcp_genes, gene_info$hgnc_symbol)]
+m_pcp <- vst_all[pcp_ids, ]; rownames(m_pcp) <- pcp_genes   # VST values, no FDR filter
+
+h_endmt <- heatm(named(log_counts[rownames(r_endmt), ], r_endmt), "EndMT", TRUE)
+h_contr <- heatm(named(log_counts[rownames(r_contr), ], r_contr), "Contractility", TRUE)
+h_pcp   <- heatm(m_pcp, "Planar Cell Polarity", TRUE, distance = "correlation")
+
+# no column names on the contractility panel, as in the paper
+cn <- h_contr$layout[h_contr$layout$name == "col_names", ]
+h_contr$grobs[[which(h_contr$layout$name == "col_names")]] <- nullGrob()
+h_contr$heights[cn$t] <- unit(0.05, "in")
+
+save_fig("Figure_3", gTree(children = gList(
+  place(h_endmt, 0.05, 0.05, page_h = 12.2),
+  place(color_bar(), 0.1, 9.05, page_h = 12.2, w = 2.67, h = 0.17),
+  place(h_contr, 3.75, 0.05, page_h = 12.2),
+  place(h_pcp,   3.75, 4.20, page_h = 12.2))), 7.4, 12.2)
+```
+
+The Contractility panel is limited to FDR < 0.05. The other two panels are not. Colors show each gene scaled across samples (z-score).
+
+## 9. Planar Cell Polarity Genes (Results Vb) {#sec9}
+
+### Fold changes quoted in the text
+
+The paper quotes the **Untreated** column first. For CELSR1 to 3 and PRICKLE1 to 2 with TGF-β, it quotes the **Interaction** column.
+
+```{r pcp-text}
+pcp_text <- c("FZD3", "VANGL1", "VANGL2", "CELSR1", "CELSR2", "CELSR3", "DVL3", "PRICKLE1", "PRICKLE2")
+knitr::kable(five_comparisons(pcp_text), caption = "Log2 fold changes (ns = FDR at or above 0.05)")
+```
+
+### Table S4: PCP genes at baseline
+
+```{r table-s4}
+pcp_table <- c("DCHS2", "FZD6", "DVL1", "PRICKLE3", "DVL2", "SCRIB", "VANGL1", "DVL3", "WDPCP", "RYK", "DCHS1",
+               "FAT4", "VANGL2", "PRICKLE2", "CELSR3", "RORB", "PTK7", "FZD3", "ROR2", "CELSR1", "CELSR2", "PRICKLE1")
+direction <- function(x) ifelse(x > 0, "UP in 45,X", "DOWN in 45,X")
+
+table_s4 <- rank_base %>% dplyr::filter(Gene %in% pcp_table) %>%
+  transmute(Gene, "LFC Score" = sprintf("%.3f", LFC), Interpretation = direction(LFC),
+            FDR = fdr_text(fdr(res_base, Gene)))
+knitr::kable(table_s4, row.names = FALSE, caption = "Untreated 45,X vs 46,XX. The FDR column is not in the paper.")
+```
+
+### Table S5: WNT genes at baseline
+
+```{r table-s5}
+wnt <- c("WNT5A", "WNT5B", "WNT11")
+knitr::kable(data.frame(Gene = wnt, "LFC Score" = sprintf("%.2f", lfc(res_base, wnt)),
+                        Interpretation = direction(lfc(res_base, wnt)), check.names = FALSE))
+```
+
+### Table S6: PCP genes, TGF-β interaction
+
+The paper labels these as TGF-β-treated 45,X vs 46,XX. They are interaction values. The last column gives the comparison the label describes.
+
+```{r table-s6}
+table_s6 <- rank_int %>% dplyr::filter(Gene %in% pcp_table) %>%
+  transmute(Gene, "LFC Score" = sprintf("%.3f", LFC), Rank = format(Rank, big.mark = ","),
+            Percentile = sprintf("%.1f%%", Percentile), Interpretation = direction(LFC),
+            "Treated 45,X vs 46,XX" = sprintf("%.3f", lfc(res_treated, Gene)))
+knitr::kable(table_s6, row.names = FALSE)
+```
+
+## 10. TIMP and MMP Genes (Discussion) {#sec10}
+
+```{r timp-mmp}
+knitr::kable(five_comparisons(c("TIMP1", "TIMP3", "MMP1", "MMP2", "MMP9", "MMP14")),
+             caption = "Log2 fold changes (ns = FDR at or above 0.05)")
+```

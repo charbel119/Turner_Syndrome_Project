@@ -1,0 +1,13 @@
+,Karyotype,Treatment
+Euploid_1,46XX,Control
+Euploid_2,46XX,Control
+Euploid_3,46XX,Control
+Euploid_TGF_1,46XX,TGF
+Euploid_TGF_2,46XX,TGF
+Euploid_TGF_3,46XX,TGF
+Aneuploid_1,45XO,Control
+Aneuploid_2,45XO,Control
+Aneuploid_3,45XO,Control
+Aneuploid_TGF_1,45XO,TGF
+Aneuploid_TGF_2,45XO,TGF
+Aneuploid_TGF_3,45XO,TGF

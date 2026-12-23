@@ -1,0 +1,241 @@
+---
+title: "EndMT Effector & Contractile Gene Heatmaps — iPSC-EC (45,X vs 46,XX)"
+author: "Charbel"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+
+Self-contained version of the two manuscript heatmaps (EndMT effector genes
+and contractile genes) pulled out of `RNAAnalysis.Rmd`. Produces:
+
+  - `heatmap_endmt_effector.png`      — square cells, no title/legend
+  - `heatmap_contractile.png`         — square cells, no title/legend, genes
+                                         that overlap the EndMT list removed
+  - `heatmap_legend_interaction.png`  — standalone color scale + Treatment/
+                                         Karyotype legend (shared by both)
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+suffix <- "interaction"
+```
+
+## 1. Libraries
+
+```{r}
+library(DESeq2)
+library(edgeR)
+library(dplyr)
+library(stringr)
+library(glue)
+library(pheatmap)
+library(grid)
+library(gtable)
+library(org.Hs.eg.db)
+library(AnnotationDbi)
+```
+
+## 2. Data Import
+
+```{r}
+cnt <- read.csv("EC1.csv", row.names = 1)
+mtd <- read.csv("EC_mtd.csv", row.names = 1)
+
+stopifnot(all(colnames(cnt) == rownames(mtd)))
+```
+
+## 3. DESeq2: Build, Filter, Run
+
+```{r}
+mtd$Karyotype  <- factor(mtd$Karyotype,  levels = c("46XX", "45XO"))
+mtd$Treatment  <- factor(mtd$Treatment,  levels = c("Control", "TGF"))
+
+dds <- DESeqDataSetFromMatrix(countData = cnt,
+                               colData   = mtd,
+                               design    = ~Karyotype * Treatment)
+
+keep <- rowSums(counts(dds)) >= 10
+dds  <- dds[keep, ]
+
+cpm_values <- cpm(counts(dds))
+keep <- rowSums(cpm_values >= 0.5) >= 1
+dds  <- dds[keep, ]
+
+dds <- DESeq(dds, test = "LRT", reduced = ~Karyotype + Treatment)
+```
+
+## 4. Gene Symbol Mapping
+
+Uses the local `org.Hs.eg.db` annotation database instead of `biomaRt`/Ensembl
+(no internet/server dependency, so it won't hit the intermittent BioMart 405/500
+errors).
+
+```{r}
+result <- results(dds, name = "Karyotype45XO.TreatmentTGF", alpha = 0.05)
+
+ensg_ids  <- rownames(result)
+gene_info <- AnnotationDbi::select(org.Hs.eg.db,
+                                    keys     = ensg_ids,
+                                    keytype  = "ENSEMBL",
+                                    columns  = c("SYMBOL", "ENTREZID"))
+gene_info <- gene_info[!duplicated(gene_info$ENSEMBL), ]
+
+result_all_chr <- as.data.frame(result)
+result_all_chr$hgnc_symbol <- gene_info$SYMBOL[match(rownames(result_all_chr), gene_info$ENSEMBL)]
+result_all_chr$entrezID    <- gene_info$ENTREZID[match(rownames(result_all_chr), gene_info$ENSEMBL)]
+```
+
+## 5. Gene Sets
+
+```{r}
+# EndMT effector / regulator gene set
+endmt_effectors <- c(
+  "PECAM1", "VWF", "CDH5", "KDR", "TEK", "EMCN", "RAMP2", "ROBO4", "ESAM",
+  "KLF2", "KLF4", "SNAI1", "SNAI2", "TWIST1", "ZEB1", "ZEB2", "VIM",
+  "ACTA2", "TAGLN", "CNN1", "FN1", "COL1A1", "COL1A2", "COL3A1", "COL5A1",
+  "POSTN", "SPARC", "CTGF", "SERPINE1", "LOX", "PLOD2", "TIMP1", "TIMP3",
+  "MMP2", "MMP9", "TGFB1I1", "SMAD7"
+)
+
+endmt_eff <- result_all_chr[result_all_chr$hgnc_symbol %in% endmt_effectors, ]
+
+# Contractile gene set, with any gene already in endmt_effectors removed
+# so the two heatmaps show mutually exclusive genes
+contractile_genes_all <- c(
+  "ACTA2", "CNN1", "TAGLN", "MYH11", "TSPAN2", "ITGA8", "SMTN", "DHX32OS",
+  "SERPINE1", "FN1", "COL1A1", "MMP14", "SMAD7", "MYH10", "CNN2", "MYLK",
+  "MYL9", "TPM1", "TPM2", "ACTG2", "VIM", "ITGA5", "ITGB1", "FLNA", "FLNB",
+  "RHOA", "RHOC", "RHOB", "ROCK1", "ROCK2", "ARHGEF1", "ARHGEF2",
+  "ARHGEF11", "DIAPH1", "CTGF", "EDN1", "PDGFRB", "COL1A2", "COL3A1",
+  "VCL", "PXN", "TLN1"
+)
+contractile_genes <- setdiff(contractile_genes_all, endmt_effectors)
+
+res_contract <- result_all_chr[result_all_chr$hgnc_symbol %in% contractile_genes, ]
+```
+
+## 6. Significant DEG filter (for the contractile set)
+
+```{r}
+sig_DEG <- function(result, hgnc) {
+  as.data.frame(result) %>%
+    filter({{hgnc}} != "NA") %>%
+    filter(padj < 0.05) %>%
+    arrange(padj) %>%
+    filter(!str_detect({{hgnc}}, "P\\d{1,2}$"))
+}
+
+sig_contractile <- sig_DEG(res_contract, hgnc_symbol)
+```
+
+## 7. Heatmap Function
+
+Same green-black-red scale as the original `heatm()`, but with square cells
+and the title/scale/legend turned off by default. Column labels are
+remapped from the sample names (`Euploid_1`, `Aneuploid_TGF_2`, ...) to
+karyotype notation (`46,XX_1`, `45,X_TGF_2`, ...) for display only -- the
+underlying sample names/data are untouched.
+
+Rows are now hierarchically clustered by default (`cluster_rows = TRUE`),
+so genes with similar expression patterns across samples sit next to each
+other instead of the original manual ordering -- makes the red/green
+blocks much easier to read at a glance. The dendrogram tree itself is
+hidden (`treeheight_row = 0`) to keep the same clean look; set
+`show_dendro = TRUE` if you want the tree lines back.
+
+```{r}
+# Euploid_1 -> 46,XX_1 ; Aneuploid_TGF_2 -> 45,X_TGF_2 (display only)
+karyotype_labels <- function(sample_names) {
+  sample_names %>%
+    str_replace("^Aneuploid", "45,X") %>%
+    str_replace("^Euploid", "46,XX")
+}
+
+heatm <- function(genes, title, show_title = FALSE, show_legend = FALSE,
+                   show_annotation = FALSE, cluster_genes = TRUE,
+                   show_dendro = FALSE, cell_size = 16) {
+  top_genes  <- rownames(genes[order(genes$padj), ])
+  norm_counts <- counts(dds, normalized = TRUE)
+  top_counts  <- norm_counts[top_genes, ]
+  rownames(top_counts) <- result_all_chr$hgnc_symbol[match(rownames(top_counts), rownames(result_all_chr))]
+
+  pheatmap(log2(top_counts + 1),
+           annotation_col     = if (show_annotation) mtd else NA,
+           show_rownames      = TRUE,
+           show_colnames      = TRUE,
+           labels_col         = karyotype_labels(colnames(top_counts)),
+           cluster_rows       = cluster_genes,
+           cluster_cols       = FALSE,
+           clustering_distance_rows = "euclidean",
+           clustering_method  = "complete",
+           treeheight_row     = if (show_dendro) 40 else 0,
+           scale              = "row",
+           color              = colorRampPalette(c("green", "black", "red"))(100),
+           main               = if (show_title) glue("{title}, of {suffix}") else NA,
+           legend             = show_legend,
+           annotation_legend  = show_legend,
+           cellwidth          = cell_size,
+           cellheight         = cell_size)
+}
+
+heatm_legend_only <- function(genes, filename, cell_size = 16) {
+  top_genes  <- rownames(genes[order(genes$padj), ])
+  norm_counts <- counts(dds, normalized = TRUE)
+  top_counts  <- norm_counts[top_genes, ]
+  rownames(top_counts) <- result_all_chr$hgnc_symbol[match(rownames(top_counts), rownames(result_all_chr))]
+
+  p <- pheatmap(log2(top_counts + 1),
+                annotation_col     = mtd,
+                show_rownames      = TRUE,
+                show_colnames      = TRUE,
+                labels_col         = karyotype_labels(colnames(top_counts)),
+                cluster_rows       = FALSE,
+                cluster_cols       = FALSE,
+                scale              = "row",
+                color              = colorRampPalette(c("green", "black", "red"))(100),
+                main               = NA,
+                legend             = TRUE,
+                annotation_legend  = TRUE,
+                cellwidth          = cell_size,
+                cellheight         = cell_size,
+                silent             = TRUE)
+
+  png(filename, width = 3, height = 5, units = "in", res = 300)
+  grid.newpage()
+  legend_grobs <- gtable_filter(p$gtable, "(^legend$)|(^annotation_legend$)")
+  grid.draw(legend_grobs)
+  dev.off()
+}
+```
+
+## 8. EndMT Effector Genes Heatmap
+
+```{r, fig.width=8, fig.height=12}
+png("heatmap_endmt_effector.png", width = 8, height = 12, units = "in", res = 300)
+heat_endmt <- heatm(endmt_eff, "Heatmap of ENDMT Effector Genes")
+dev.off()
+
+heatm(endmt_eff, "Heatmap of ENDMT Effector Genes")
+```
+
+## 9. Contractile Genes Heatmap (EndMT overlap removed)
+
+```{r, fig.width=8, fig.height=9}
+png("heatmap_contractile.png", width = 8, height = 9, units = "in", res = 300)
+heat_contractile <- heatm(sig_contractile, "Heatmap of Differentially Expressed Contractile Genes")
+dev.off()
+
+heatm(sig_contractile, "Heatmap of Differentially Expressed Contractile Genes")
+```
+
+## 10. Standalone Legend (color scale + Treatment/Karyotype key)
+
+Shared by both heatmaps above — same scale, same categories.
+
+```{r}
+heatm_legend_only(sig_contractile, glue("heatmap_legend_{suffix}.png"))
+```

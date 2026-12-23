@@ -1,0 +1,296 @@
+---
+title: "PCP / WNT Non-Canonical Pathway Heatmaps — 45,X vs 46,XX"
+author: "Charbel"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+---
+
+## Libraries & Data
+
+```{r libraries}
+library(edgeR)
+library(DESeq2)
+library(pheatmap)
+library(grid)
+library(gtable)
+library(org.Hs.eg.db)
+library(AnnotationDbi)
+library(glue)
+library(scales)
+```
+
+```{r load-data}
+counts <- round(as.matrix(read.csv("EC1.csv", row.names = 1, check.names = FALSE)), 0)
+mtd    <- read.csv("EC_mtd.csv", row.names = 1)
+
+# Filter low-expression genes (same filter as main pipeline)
+cpm_raw <- edgeR::cpm(edgeR::DGEList(counts = counts))
+counts  <- counts[apply(cpm_raw, 1, function(x) sum(x >= 0.5)) >= 1, ]
+cat(nrow(counts), "genes retained across", ncol(counts), "samples\n")
+```
+
+---
+
+## VST Matrices
+
+```{r vst}
+mtd$Karyotype <- factor(mtd$Karyotype, levels = c("46XX", "45XO"))
+mtd$Treatment  <- factor(mtd$Treatment,  levels = c("Control", "TGF"))
+
+# All 12 samples — used for the interaction heatmap
+col_data_all <- data.frame(
+  row.names = colnames(counts),
+  condition = factor(gsub("_[0-9]+$", "", colnames(counts)))
+)
+dds_all  <- DESeqDataSetFromMatrix(counts, colData = col_data_all, design = ~condition)
+dds_all  <- estimateSizeFactors(dds_all)
+vst_all  <- assay(vst(dds_all, blind = TRUE))
+
+# Controls only — used for the baseline heatmap
+keep_ctrl <- !grepl("TGF", colnames(vst_all))
+vst_ctrl  <- vst_all[, keep_ctrl]
+
+cat("All samples:    ", paste(colnames(vst_all),  collapse = ", "), "\n")
+cat("Control samples:", paste(colnames(vst_ctrl), collapse = ", "), "\n")
+```
+
+---
+
+## Symbol Mapping
+
+```{r symbol-mapping}
+ensembl_ids <- gsub("\\..*", "", rownames(vst_all))
+
+symbol_map <- AnnotationDbi::mapIds(
+  org.Hs.eg.db,
+  keys     = ensembl_ids,
+  column   = "SYMBOL",
+  keytype  = "ENSEMBL",
+  multiVals = "first"
+)
+names(symbol_map) <- rownames(vst_all)
+
+# Rename rows of a VST matrix from ENSG to gene symbol
+to_symbols <- function(mat) {
+  syms <- symbol_map[rownames(mat)]
+  syms[is.na(syms)] <- rownames(mat)[is.na(syms)]
+  dups <- duplicated(syms) | duplicated(syms, fromLast = TRUE)
+  syms[dups] <- paste0(syms[dups], " (", rownames(mat)[dups], ")")
+  rownames(mat) <- syms
+  mat
+}
+
+# Reverse map: symbol → ENSG (with fallback to org.Hs.eg.db)
+inv_map <- setNames(names(symbol_map), unname(symbol_map))
+
+symbol_to_ensembl <- function(symbols, vst_mat) {
+  matched <- inv_map[symbols]
+  found   <- !is.na(matched)
+  if (!all(found)) {
+    missing <- symbols[!found]
+    fb      <- AnnotationDbi::mapIds(
+      org.Hs.eg.db, keys = missing,
+      column = "ENSEMBL", keytype = "SYMBOL", multiVals = "first"
+    )
+    fb_in           <- fb[fb %in% rownames(vst_mat)]
+    matched[names(fb_in)] <- fb_in
+  }
+  unname(matched[!is.na(matched) & matched %in% rownames(vst_mat)])
+}
+```
+
+---
+
+## Heatmap Functions
+
+*(Same colour scheme, clustering, and gene content as before — rendered with pheatmap for square cells.)*
+
+```{r heatmap-functions}
+# ── Baseline / Controls heatmap (6 samples) ─────────────────────────────────
+draw_ctrl_heatmap <- function(eids, title = "", vst_mat = vst_ctrl,
+                               cell_size = 16) {
+  if (length(eids) < 2) { cat("< 2 genes mapped, skipping\n"); return(invisible(NULL)) }
+  expr <- to_symbols(vst_mat[eids, , drop = FALSE])
+  expr <- expr[apply(expr, 1, sd) > 1e-20, , drop = FALSE]
+  if (nrow(expr) < 2) { cat("< 2 variable genes, skipping\n"); return(invisible(NULL)) }
+
+  # Rename columns: Euploid → 46,XX  |  Aneuploid → 45,X
+  colnames(expr) <- gsub("^Euploid_",   "46,XX_",  colnames(expr))
+  colnames(expr) <- gsub("^Aneuploid_", "45,X_",   colnames(expr))
+
+  pheatmap(expr,
+           annotation_col           = NA,
+           show_rownames            = TRUE,
+           show_colnames            = TRUE,
+           cluster_rows             = TRUE,
+           cluster_cols             = FALSE,
+           clustering_distance_rows = "correlation",
+           scale                    = "row",
+           color                    = colorRampPalette(c("green", "black", "red"))(100),
+           main                     = title,
+           legend                   = FALSE,
+           annotation_legend        = FALSE,
+           treeheight_row           = 0,
+           cellwidth                = cell_size,
+           cellheight               = cell_size)
+}
+
+# ── Interaction heatmap (all 12 samples) ─────────────────────────────────────
+draw_interaction_heatmap <- function(eids, title = "", vst_mat = vst_all,
+                                      cell_size = 16) {
+  if (length(eids) < 2) { cat("< 2 genes mapped, skipping\n"); return(invisible(NULL)) }
+  expr <- to_symbols(vst_mat[eids, , drop = FALSE])
+  expr <- expr[apply(expr, 1, sd) > 1e-20, , drop = FALSE]
+  if (nrow(expr) < 2) { cat("< 2 variable genes, skipping\n"); return(invisible(NULL)) }
+
+  # Rename columns: Euploid → 46,XX  |  Aneuploid → 45,X
+  colnames(expr) <- gsub("^Euploid_TGF_",   "46,XX_TGF_", colnames(expr))
+  colnames(expr) <- gsub("^Euploid_",        "46,XX_",     colnames(expr))
+  colnames(expr) <- gsub("^Aneuploid_TGF_",  "45,X_TGF_",  colnames(expr))
+  colnames(expr) <- gsub("^Aneuploid_",       "45,X_",      colnames(expr))
+
+  pheatmap(expr,
+           annotation_col           = NA,
+           show_rownames            = TRUE,
+           show_colnames            = TRUE,
+           cluster_rows             = TRUE,
+           cluster_cols             = FALSE,
+           clustering_distance_rows = "correlation",
+           scale                    = "row",
+           color                    = colorRampPalette(c("green", "black", "red"))(100),
+           main                     = title,
+           legend                   = FALSE,
+           annotation_legend        = FALSE,
+           treeheight_row           = 0,
+           cellwidth                = cell_size,
+           cellheight               = cell_size)
+}
+```
+
+---
+
+## PCP Gene List
+
+```{r pcp-gene-list}
+# Wnt / Planar Cell Polarity (PCP) pathway — non-canonical Wnt signalling
+# WNT5A is the key finding; all other genes are core PCP components
+pcp_genes <- c(
+  # Ligands
+  "WNT5A", "WNT5B",
+  # Receptors & co-receptors
+  "ROR1", "ROR2",
+  "PTK7",                          # strongest interaction signal (top 0.4% Signed-P)
+  "FZD3", "FZD6", "FZD7",
+  # Core PCP cadherins
+  "CELSR1", "CELSR2", "CELSR3",   # Flamingo homologs
+  "FAT4",                          # 2nd strongest interaction (top 3.4% Signed-P)
+  "DCHS2",                         # outlier — opposite direction (+60% percentile shift)
+  # Core PCP complex
+  "VANGL1", "VANGL2",              # Van Gogh-like
+  "PRICKLE1", "PRICKLE2", "PRICKLE3",
+  # Signal transducers
+  "DVL1", "DVL2", "DVL3",
+  # Downstream effectors
+  "DAAM1", "DAAM2",
+  "RHOA", "RAC1", "CDC42",
+  "ROCK1", "ROCK2",
+  "MAPK8"   # JNK
+)
+
+cat("PCP gene list:", length(pcp_genes), "genes\n")
+cat(paste(pcp_genes, collapse = ", "), "\n")
+
+# Map to ENSG IDs present in the VST matrix
+pcp_eids_all  <- symbol_to_ensembl(pcp_genes, vst_all)
+pcp_eids_ctrl <- symbol_to_ensembl(pcp_genes, vst_ctrl)
+
+cat("\nMapped for interaction heatmap:", length(pcp_eids_all),  "genes\n")
+cat("Mapped for baseline heatmap:   ", length(pcp_eids_ctrl), "genes\n")
+```
+
+---
+
+## Heatmap 1 — Baseline (Controls only: 45,X vs 46,XX)
+
+*Uses VST from the 6 control samples only. Shows the baseline expression difference between karyotypes.*
+
+```{r heatmap-baseline, fig.width=8, fig.height=10}
+draw_ctrl_heatmap(
+  eids  = pcp_eids_ctrl,
+  title = "PCP / WNT Non-Canonical — Baseline 45,X vs 46,XX (Controls only)"
+)
+```
+
+```{r save-baseline}
+n_genes_ctrl <- length(pcp_eids_ctrl)
+fig_h_ctrl   <- if (n_genes_ctrl <= 15) 6 else if (n_genes_ctrl <= 30) 8 else 11
+
+pdf("PCP_WNT5A_Baseline_Heatmap.pdf", width = 10, height = fig_h_ctrl)
+draw_ctrl_heatmap(
+  eids  = pcp_eids_ctrl,
+  title = "PCP / WNT Non-Canonical — Baseline 45,X vs 46,XX (Controls only)"
+)
+dev.off()
+
+png("PCP_WNT5A_Baseline_Heatmap.png", width = 2400, height = fig_h_ctrl * 250, res = 250)
+draw_ctrl_heatmap(
+  eids  = pcp_eids_ctrl,
+  title = "PCP / WNT Non-Canonical — Baseline 45,X vs 46,XX (Controls only)"
+)
+dev.off()
+
+cat("Saved: PCP_WNT5A_Baseline_Heatmap.pdf / .png\n")
+```
+
+---
+
+## Heatmap 2 — Interaction (All 12 samples: 45,X vs 46,XX × ±TGF-β)
+
+*Uses VST from all 12 samples. Shows how the karyotype × TGF-β interaction reshapes PCP/WNT expression — WNT5A surges to top 1% in 45,X + TGF-β.*
+
+```{r heatmap-interaction, fig.width=11, fig.height=10}
+draw_interaction_heatmap(
+  eids  = pcp_eids_all,
+  title = "PCP / WNT Non-Canonical — Interaction 45,X × TGF-β (All 12 samples)"
+)
+```
+
+```{r save-interaction}
+n_genes_all <- length(pcp_eids_all)
+fig_h_all   <- if (n_genes_all <= 15) 6 else if (n_genes_all <= 30) 8 else 11
+
+pdf("PCP_WNT5A_Interaction_Heatmap.pdf", width = 12, height = fig_h_all)
+draw_interaction_heatmap(
+  eids  = pcp_eids_all,
+  title = "PCP / WNT Non-Canonical — Interaction 45,X × TGF-β (All 12 samples)"
+)
+dev.off()
+
+png("PCP_WNT5A_Interaction_Heatmap.png", width = 2800, height = fig_h_all * 250, res = 250)
+draw_interaction_heatmap(
+  eids  = pcp_eids_all,
+  title = "PCP / WNT Non-Canonical — Interaction 45,X × TGF-β (All 12 samples)"
+)
+dev.off()
+
+cat("Saved: PCP_WNT5A_Interaction_Heatmap.pdf / .png\n")
+```
+
+---
+
+## Session Info
+
+```{r session-info}
+sessionInfo()
+```

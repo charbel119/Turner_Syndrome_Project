@@ -1,0 +1,1206 @@
+---
+title: "Differential Expression Analysis — 45,X vs 46,XX Controls (LRT Method)"
+output:
+  html_document:
+    keep_md: true
+---
+
+## Libraries
+```{r libraries, message=FALSE, warning=FALSE}
+library(edgeR)
+library(DESeq2)
+library(ggplot2)
+library(tidyr)
+```
+
+## Load & Filter
+```{r load-filter, message=FALSE}
+counts <- round(as.matrix(read.csv("EC1.csv", row.names = 1, check.names = FALSE)), 0)
+
+# Filter low-expression genes: CPM >= 0.5 in at least 1 sample
+cpm_raw <- edgeR::cpm(edgeR::DGEList(counts = counts))
+counts  <- counts[apply(cpm_raw, 1, function(x) sum(x >= 0.5)) >= 1, ]
+
+cat(nrow(counts), "genes retained across", ncol(counts), "samples\n")
+```
+
+## DESeq2 (Kennedy's Method — Controls Only)
+```{r deseq2, message=FALSE}
+# ── Parameters (Kennedy's method) ──
+fdr_cutoff <- 0.05
+fc_cutoff  <- 1   # no LFC cutoff (log2(1) = 0)
+alpha      <- 0.05
+
+# ── Metadata ──
+mtd <- read.csv("EC_mtd.csv", row.names = 1)
+mtd$Karyotype <- factor(mtd$Karyotype, levels = c("46XX", "45XO"))
+mtd$Treatment <- factor(mtd$Treatment, levels = c("Control", "TGF"))
+
+# Filter to controls only
+mtd <- mtd[mtd$Treatment == "Control", ]
+counts <- counts[, colnames(counts) %in% rownames(mtd)]
+
+# Ensure sample order matches
+counts <- counts[, rownames(mtd)]
+
+dds <- DESeqDataSetFromMatrix(
+  countData = counts,
+  colData   = mtd,
+  design    = ~ Karyotype
+)
+dds <- DESeq(dds)
+
+resultsNames(dds)
+```
+
+## Aneuploid vs. Euploid (Controls Only)
+```{r results-aneu-eup}
+res <- results(dds,
+  name                 = "Karyotype_45XO_vs_46XX",
+  independentFiltering = TRUE,
+  alpha                = alpha
+)
+
+# Classify (iDEP logic: fct_05_deg.R lines 1066-1078)
+res$regulation <- "NS"
+res$regulation[res$log2FoldChange >  log2(fc_cutoff) & res$padj < fdr_cutoff] <- "Up"
+res$regulation[res$log2FoldChange < -log2(fc_cutoff) & res$padj < fdr_cutoff] <- "Down"
+
+deg_n <- table(res$regulation)
+cat("Up:  ", deg_n["Up"], "\nDown:", deg_n["Down"], "\n")
+```
+
+## Summary Table
+```{r summary-table}
+deg_summary <- data.frame(
+  Comparison = "Aneuploid-Euploid",
+  Up   = as.integer(deg_n["Up"]),
+  Down = as.integer(deg_n["Down"])
+)
+knitr::kable(deg_summary, caption = "Differentially expressed genes (FDR < 0.05, no LFC cutoff)")
+```
+
+## DEG Bar Plot
+```{r Barplot-Aneuploid-vs-Euploid-Controls, fig.width=6, fig.height=3, dpi=300}
+deg_long <- pivot_longer(deg_summary, cols = c("Up", "Down"),
+                         names_to = "Regulation", values_to = "Count")
+deg_long$Regulation <- factor(deg_long$Regulation, levels = c("Down", "Up"))
+
+ggplot(deg_long, aes(x = Comparison, y = Count, fill = Regulation)) +
+  geom_col(position = "dodge", width = 0.6) +
+  geom_text(aes(label = Count), position = position_dodge(0.6),
+            hjust = -0.1, size = 3.5) +
+  coord_flip() +
+  scale_fill_manual(values = c("Up" = "#E41A1C", "Down" = "#4DAF4A")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(x = NULL, y = "Number of differentially expressed genes",
+       fill = "Regulation") +
+  theme_bw(base_size = 12) +
+  theme(panel.grid.major.y = element_blank(), legend.position = "top")
+```
+
+
+## Heatmaps
+
+Expression heatmaps of DEGs using the same pipeline as iDEP 2.0
+(`fct_12_heatmap.R`): row-centered VST expression, outliers clipped at
+±3 SD, Pearson-correlation distance with average linkage for row
+clustering, columns in original order.
+```{r heatmap-setup, message=FALSE, warning=FALSE}
+library(ComplexHeatmap)
+library(circlize)
+library(org.Hs.eg.db)
+
+# ── VST expression matrix (controls only, already filtered) ──
+cpm_raw2 <- edgeR::cpm(edgeR::DGEList(counts = counts))
+filt     <- counts[apply(cpm_raw2, 1, function(x) sum(x >= 0.5)) >= 1, ]
+
+col_data_vst <- data.frame(
+  row.names = colnames(filt),
+  condition = factor(gsub("_[0-9]+$", "", colnames(filt)))
+)
+dds_vst <- DESeqDataSetFromMatrix(filt, colData = col_data_vst, design = ~condition)
+dds_vst <- estimateSizeFactors(dds_vst)
+vst_mat <- assay(vst(dds_vst, blind = TRUE))
+
+cat("Heatmap samples:", paste(colnames(vst_mat), collapse = ", "), "\n")
+
+# ── Ensembl → Gene Symbol mapping ──
+ensembl_ids <- gsub("\\..*", "", rownames(vst_mat))  # strip version suffix
+symbol_map  <- AnnotationDbi::mapIds(
+  org.Hs.eg.db,
+  keys    = ensembl_ids,
+  column  = "SYMBOL",
+  keytype = "ENSEMBL",
+  multiVals = "first"
+)
+# Named vector: ENSG... → symbol (NA if unmapped)
+names(symbol_map) <- rownames(vst_mat)
+
+# Helper: swap Ensembl rownames for gene symbols (keep Ensembl if no match)
+to_symbols <- function(mat) {
+  syms <- symbol_map[rownames(mat)]
+  syms[is.na(syms)] <- rownames(mat)[is.na(syms)]
+  # Handle duplicates by appending Ensembl suffix
+  dups <- duplicated(syms) | duplicated(syms, fromLast = TRUE)
+  syms[dups] <- paste0(syms[dups], " (", rownames(mat)[dups], ")")
+  rownames(mat) <- syms
+  mat
+}
+```
+```{r heatmap-helpers}
+# ── DEG gene list with fold & FDR ──
+res_df <- as.data.frame(res)
+res_df <- res_df[!is.na(res_df$padj), ]
+degs   <- res_df[abs(res_df$log2FoldChange) > log2(fc_cutoff) & res_df$padj < fdr_cutoff, ]
+
+# Direction bar: -1 / 1
+bar_vec        <- ifelse(degs$log2FoldChange > 0, 1, -1)
+names(bar_vec) <- rownames(degs)
+
+# ── Shared heatmap drawing function (mirrors deg_heatmap) ──
+draw_deg_heatmap <- function(gene_ids, bar, title = "", show_names = TRUE) {
+  # Subset expression matrix to selected genes
+  expr <- vst_mat[gene_ids, , drop = FALSE]
+
+  # Swap Ensembl IDs → gene symbols
+  expr <- to_symbols(expr)
+
+  # Row-center (iDEP line 29: df - apply(df, 1, mean))
+  expr <- expr - rowMeans(expr)
+
+  # Clip outliers at ±3 SD from median (iDEP lines 30-33)
+  cutoff_hi <- median(expr) + 3 * sd(expr)
+  cutoff_lo <- median(expr) - 3 * sd(expr)
+  expr[expr > cutoff_hi] <- cutoff_hi
+  expr[expr < cutoff_lo] <- cutoff_lo
+
+  # Remove constant rows
+  keep <- which(apply(expr, 1, sd) > 1e-20)
+  expr <- expr[keep, , drop = FALSE]
+  bar  <- bar[keep]
+
+  # Color scale: Green-Black-Red (iDEP default)
+  col_fun <- colorRamp2(c(min(expr), 0, max(expr)), c("green", "black", "red"))
+
+  # Group annotation (top) — legend ON
+  groups <- gsub("_[0-9]+$", "", colnames(expr))
+  n_grp  <- length(unique(groups))
+  grp_colors <- setNames(
+    scales::hue_pal()(n_grp + 2)[1:n_grp],
+    unique(groups)
+  )
+  top_ann <- HeatmapAnnotation(
+    Group = groups,
+    col = list(Group = grp_colors),
+    show_annotation_name = FALSE,
+    show_legend = TRUE,
+    annotation_legend_param = list(
+      Group = list(nrow = 1, title = "Group", title_position = "leftcenter",
+                   labels_gp = gpar(fontsize = 9), title_gp = gpar(fontsize = 10))
+    )
+  )
+
+  # Direction annotation (left) — legend ON
+  bar_label <- ifelse(bar == 1, "Positive", "Negative")
+  row_colors <- setNames(
+    scales::hue_pal()(n_grp + 2)[(n_grp + 1):(n_grp + 2)],
+    c("Positive", "Negative")
+  )
+  row_ann <- rowAnnotation(
+    Change = bar_label,
+    col = list(Change = row_colors),
+    show_annotation_name = FALSE,
+    show_legend = TRUE,
+    annotation_legend_param = list(
+      Change = list(nrow = 1, title = "Change", title_position = "leftcenter",
+                    labels_gp = gpar(fontsize = 9), title_gp = gpar(fontsize = 10))
+    )
+  )
+
+  # Determine font size based on number of genes
+  n <- nrow(expr)
+  if (n <= 50) {
+    row_fontsize <- 10
+  } else if (n <= 100) {
+    row_fontsize <- 8
+  } else if (n <= 200) {
+    row_fontsize <- 6
+  } else {
+    show_names <- FALSE
+  }
+
+  ht <- Heatmap(
+    expr,
+    name = "Expression",
+    col = col_fun,
+    column_title = title,
+    cluster_rows = TRUE,
+    clustering_method_rows = "average",
+    clustering_distance_rows = function(x) as.dist(1 - cor(t(x), method = "pearson")),
+    cluster_columns = FALSE,
+    show_row_dend = FALSE,
+    show_row_names = show_names,
+    row_names_gp = if (show_names) gpar(fontsize = row_fontsize) else gpar(),
+    show_column_names = TRUE,
+    column_names_gp = gpar(fontsize = 11),
+    top_annotation = top_ann,
+    left_annotation = row_ann,
+    width = unit(10, "cm"),
+    heatmap_legend_param = list(
+      direction = "horizontal",
+      legend_width = unit(5, "cm"),
+      title = "Color Key",
+      title_position = "topcenter",
+      labels_gp = gpar(fontsize = 9),
+      title_gp = gpar(fontsize = 10)
+    ),
+    use_raster = TRUE, raster_quality = 1
+  )
+
+  draw(ht,
+    heatmap_legend_side = "bottom",
+    annotation_legend_side = "bottom",
+    merge_legend = TRUE
+  )
+}
+```
+
+### Heatmap — Sorted by FDR
+
+Top DEGs ranked by ascending adjusted p-value (most significant first).
+```{r FDR-Heatmap-Aneuploid-vs-Euploid-Controls, fig.width=10, fig.height=8, dpi=300}
+# Use top 100 for readable gene names; change to nrow(degs) for all DEGs
+n_top <- min(nrow(degs), 25)
+
+top_fdr <- degs[order(degs$padj), ]
+top_fdr <- head(top_fdr, n_top)
+ids_fdr <- rownames(top_fdr)
+bar_fdr <- bar_vec[ids_fdr]
+
+# Sort by direction for display (iDEP: genes ordered by bar)
+ord     <- order(bar_fdr)
+ids_fdr <- ids_fdr[ord]
+bar_fdr <- bar_fdr[ord]
+
+draw_deg_heatmap(ids_fdr, bar_fdr,
+  title = paste0("Top ", n_top, " DEGs by FDR"))
+```
+
+### Heatmap — Sorted by Fold Change
+
+Top DEGs ranked by descending absolute log₂ fold-change (largest
+effect first).
+```{r FC-Heatmap-Aneuploid-vs-Euploid-Controls, fig.width=10, fig.height=8, dpi=300}
+top_fc <- degs[order(-abs(degs$log2FoldChange)), ]
+top_fc <- head(top_fc, n_top)
+ids_fc <- rownames(top_fc)
+bar_fc <- bar_vec[ids_fc]
+
+ord    <- order(bar_fc)
+ids_fc <- ids_fc[ord]
+bar_fc <- bar_fc[ord]
+
+draw_deg_heatmap(ids_fc, bar_fc,
+  title = paste0("Top ", n_top, " DEGs by |Fold Change|"))
+```
+
+Key changes to match the iDEP screenshot: figure size **10×8**, heatmap body **10 cm wide**, gene names **10pt**, column names **11pt**. This should give you that wide, spacious look.
+
+
+
+## Volcano Plots
+```{r volcano-setup, message=FALSE, warning=FALSE}
+library(ggrepel)
+library(org.Hs.eg.db)
+
+# ── Build volcano data frame ──
+vol_df <- as.data.frame(res)
+vol_df <- vol_df[!is.na(vol_df$padj), ]
+vol_df$neg_log10_padj <- -log10(vol_df$padj)
+
+# Map Ensembl → gene symbol for labels
+ensembl_clean <- gsub("\\..*", "", rownames(vol_df))
+symbols <- AnnotationDbi::mapIds(
+  org.Hs.eg.db,
+  keys      = ensembl_clean,
+  column    = "SYMBOL",
+  keytype   = "ENSEMBL",
+  multiVals = "first"
+)
+vol_df$symbol <- ifelse(is.na(symbols), rownames(vol_df), symbols)
+
+# Regulation factor (iDEP order: Down, None, Up)
+vol_df$Regulated <- factor(vol_df$regulation, levels = c("Down", "NS", "Up"))
+levels(vol_df$Regulated)[levels(vol_df$Regulated) == "NS"] <- "None"
+
+# ── Distance from origin (normalised so both axes contribute equally) ──
+lfc_range  <- max(abs(vol_df$log2FoldChange), na.rm = TRUE)
+pval_range <- max(vol_df$neg_log10_padj, na.rm = TRUE)
+vol_df$dist_origin <- sqrt(
+  (vol_df$log2FoldChange / lfc_range)^2 +
+  (vol_df$neg_log10_padj / pval_range)^2
+)
+
+# ── Shared volcano drawing function ──
+draw_volcano <- function(df, label_ids, title = "") {
+  df$label <- ifelse(rownames(df) %in% label_ids, df$symbol, NA)
+
+  ggplot(df, aes(x = log2FoldChange, y = neg_log10_padj, colour = Regulated)) +
+    geom_point(size = 1.2, alpha = 0.7) +
+    scale_colour_manual(
+      values = c("Down" = "#4DAF4A", "None" = "grey70", "Up" = "#E41A1C"),
+      name   = "Regulated"
+    ) +
+    geom_text_repel(
+      aes(label = label),
+      size            = 3,
+      max.overlaps    = 30,
+      segment.size    = 0.3,
+      segment.color   = "grey40",
+      show.legend     = FALSE
+    ) +
+    labs(
+      title = title,
+      x     = "Log2 Fold Change",
+      y     = expression(-log[10](Adjusted~p-Value))
+    ) +
+    theme_bw(base_size = 13) +
+    theme(
+      plot.title      = element_text(hjust = 0.5, face = "bold"),
+      legend.position = "right"
+    )
+}
+```
+
+### Volcano Plot — Labels by Absolute Fold Change
+```{r Volcano-byFC-Aneuploid-vs-Euploid-Controls, fig.width=10, fig.height=7, dpi=300}
+# Rank ALL genes by |LFC| — labels go to the far left/right extremes
+top_lfc <- head(vol_df[order(-abs(vol_df$log2FoldChange)), ], 20)
+
+draw_volcano(vol_df, rownames(top_lfc),
+  title = "Fold Change vs. Adjusted p-Value\n(Top 20 genes by |Log2 FC|)")
+```
+### Volcano Plot — Labels by Distance from Origin
+````{r Volcano-bySignificance-Aneuploid-vs-Euploid-Controls, fig.width=10, fig.height=7, dpi=300}
+# Cap -log10(padj) to avoid Inf and extreme stacking at the top
+vol_df$neg_log10_padj_cap <- pmin(vol_df$neg_log10_padj, 350)
+
+# Rank by significance
+top_dist <- head(vol_df[order(-vol_df$neg_log10_padj), ], 20)
+
+df_plot <- vol_df
+df_plot$label <- ifelse(rownames(df_plot) %in% rownames(top_dist), df_plot$symbol, NA)
+
+ggplot(df_plot, aes(x = log2FoldChange, y = neg_log10_padj_cap, colour = Regulated)) +
+  geom_point(size = 1.2, alpha = 0.7) +
+  scale_colour_manual(
+    values = c("Down" = "#4DAF4A", "None" = "grey70", "Up" = "#E41A1C"),
+    name   = "Regulated"
+  ) +
+  geom_text_repel(
+    aes(label = label),
+    size          = 3,
+    max.overlaps  = 30,
+    segment.size  = 0.3,
+    segment.color = "grey40",
+    nudge_y       = 10,
+    show.legend   = FALSE
+  ) +
+  labs(
+    title = "Fold Change vs. Adjusted p-Value\n(Top 20 genes by significance)",
+    x     = "Log2 Fold Change",
+    y     = expression(-log[10](Adjusted~p-Value))
+  ) +
+  theme_bw(base_size = 13) +
+  theme(
+    plot.title      = element_text(hjust = 0.5, face = "bold"),
+    legend.position = "right"
+  )
+````
+### Volcano Plot — Combined: Top, Sides, Mid-Zone & Bottom DEGs
+
+This volcano plot labels genes from four distinct regions: the **top**
+(most significant), the **far sides** (largest fold changes), the
+**mid-zone** (strong in both dimensions), and the **bottom extremes**
+— genes with very large fold changes but lower significance.
+
+```{r Volcano-Combined-Aneuploid-vs-Euploid-Controls, fig.width=10, fig.height=7, dpi=300}
+vol_df$neg_log10_padj_cap <- pmin(vol_df$neg_log10_padj, 350)
+
+# ── Only consider DEGs for labeling ──
+is_deg <- vol_df$Regulated != "None"
+
+# ── Tier 1: Top genes by significance ──
+tier1_pool <- vol_df[is_deg, ]
+tier1 <- head(tier1_pool[order(-tier1_pool$neg_log10_padj_cap), ], 10)
+
+# ── Tier 2: Side genes by |FC| ──
+tier2_pool <- vol_df[is_deg & !(rownames(vol_df) %in% rownames(tier1)), ]
+tier2 <- head(tier2_pool[order(-abs(tier2_pool$log2FoldChange)), ], 4)
+
+# ── Tier 3: Mid-zone — product of |FC| × significance ──
+already <- c(rownames(tier1), rownames(tier2))
+tier3_pool <- vol_df[is_deg & !(rownames(vol_df) %in% already), ]
+tier3_pool$mid_score <- abs(tier3_pool$log2FoldChange) * tier3_pool$neg_log10_padj_cap
+tier3 <- head(tier3_pool[order(-tier3_pool$mid_score), ], 21)
+
+# ── Tier 4: Bottom extremes — large |FC| but lower significance ──
+# These are the HOX genes, LDOC1, SCARA5 etc. sitting at the far edges
+already2 <- c(already, rownames(tier3))
+tier4_pool <- vol_df[is_deg & !(rownames(vol_df) %in% already2), ]
+tier4 <- head(tier4_pool[order(-abs(tier4_pool$log2FoldChange)), ], 8)
+
+# ── Combine all labeled genes (10 + 4 + 21 + 8 = 43) ──
+label_ids <- c(rownames(tier1), rownames(tier2), rownames(tier3), rownames(tier4))
+
+df_plot3 <- vol_df
+df_plot3$label <- ifelse(rownames(df_plot3) %in% label_ids, df_plot3$symbol, NA)
+
+ggplot(df_plot3, aes(x = log2FoldChange, y = neg_log10_padj_cap, colour = Regulated)) +
+  geom_point(size = 1.2, alpha = 0.7) +
+  scale_colour_manual(
+    values = c("Down" = "#4DAF4A", "None" = "grey70", "Up" = "#E41A1C"),
+    name   = "Regulated"
+  ) +
+  geom_text_repel(
+    aes(label = label),
+    size          = 3,
+    max.overlaps  = 50,
+    segment.size  = 0.3,
+    segment.color = "grey40",
+    box.padding   = 0.4,
+    point.padding = 0.2,
+    show.legend   = FALSE
+  ) +
+  labs(
+    title = "Fold Change vs. Adjusted p-Value\n(Top 43 DEGs: significance, fold change, mid-zone & bottom extremes)",
+    x     = "Log2 Fold Change",
+    y     = expression(-log[10](Adjusted~p-Value))
+  ) +
+  theme_bw(base_size = 13) +
+  theme(
+    plot.title      = element_text(hjust = 0.5, face = "bold"),
+    legend.position = "right"
+  )
+```
+
+```{r webgestalt-export}
+# Build ranked list for GSEA: gene symbol + log2FoldChange
+ranked <- data.frame(
+  symbol = vol_df$symbol,
+  rank   = vol_df$log2FoldChange
+)
+
+# Remove unmapped genes (still have ENSG IDs) and duplicates
+ranked <- ranked[!grepl("^ENSG", ranked$symbol), ]
+ranked <- ranked[!duplicated(ranked$symbol), ]
+
+# Sort by rank descending
+ranked <- ranked[order(-ranked$rank), ]
+
+# Save as tab-delimited .rnk file (WebGestalt GSEA format)
+write.table(ranked, "1GSEA_ranked_list.rnk",
+            sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+```
+
+Then on WebGestalt:
+
+- **Method of Interest**: Gene Set Enrichment Analysis (as you have selected)
+- **Organism**: Homo sapiens
+- **Functional Database**: pathway → KEGG (you can repeat with Reactome)
+- **Upload ID List**: upload the `GSEA_ranked_list.rnk` file
+- **ID Type**: Gene symbol
+
+The `.rnk` file is just two columns (no header): gene symbol and the ranking value, tab-separated. WebGestalt will handle the rest.
+
+If you wanted to do **ORA** instead, you'd upload just the gene symbols of your DEGs (one per line) rather than a ranked list.
+
+```{r webgestalt-export-signedP}
+# Signed p-value ranking: sign(log2FC) × -log10(pvalue)
+# Standard GSEA ranking metric combining effect size and significance
+ranked_sp <- data.frame(
+  symbol = vol_df$symbol,
+  rank   = sign(vol_df$log2FoldChange) * -log10(vol_df$pvalue)
+)
+
+# Remove unmapped genes (still have ENSG IDs), NAs, and duplicates
+ranked_sp <- ranked_sp[!grepl("^ENSG", ranked_sp$symbol), ]
+ranked_sp <- ranked_sp[!is.na(ranked_sp$rank) & is.finite(ranked_sp$rank), ]
+ranked_sp <- ranked_sp[!duplicated(ranked_sp$symbol), ]
+
+# Sort by rank descending
+ranked_sp <- ranked_sp[order(-ranked_sp$rank), ]
+
+# Save as tab-delimited .rnk file
+write.table(ranked_sp, "1GSEA_Aneuploid_vs_Euploid_ranked_signedP.rnk",
+            sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+cat("Signed-P ranked list:", nrow(ranked_sp), "genes\n")
+```
+
+
+
+## Concordance Analysis: RNA-seq vs. Methylation (EndMT Panel)
+
+Cross-referencing our aneuploid vs. euploid RNA-seq DEG results with
+methylation data on a curated EndMT gene panel (144 genes). The
+methylation data compares 45,X vs 46,XX endothelial cells using
+Illumina arrays, reporting average M-value log fold change and average
+beta difference per gene.
+
+```{r concordance-setup, message=FALSE, warning=FALSE}
+library(ggplot2)
+library(ggrepel)
+
+# ── Load methylation EndMT panel ──
+meth <- read.csv("gene_table_ENDMT_EC.csv", row.names = 1)
+colnames(meth) <- c("meth_logFC", "beta_diff")
+
+# ── Build RNA-seq summary per gene symbol ──
+# vol_df already has symbol, log2FoldChange, padj, Regulated from volcano chunk
+rna <- data.frame(
+  symbol       = vol_df$symbol,
+  rna_log2FC   = vol_df$log2FoldChange,
+  rna_padj     = vol_df$padj,
+  rna_reg      = as.character(vol_df$Regulated),
+  stringsAsFactors = FALSE
+)
+# Remove unmapped Ensembl IDs and duplicates (keep most significant)
+rna <- rna[!grepl("^ENSG", rna$symbol), ]
+rna <- rna[order(rna$rna_padj), ]
+rna <- rna[!duplicated(rna$symbol), ]
+
+# ── Merge on gene symbol ──
+meth$symbol <- rownames(meth)
+merged <- merge(rna, meth, by = "symbol")
+
+cat(nrow(merged), "of", nrow(meth), "EndMT panel genes found in RNA-seq data\n")
+```
+
+### Concordance Scatter Plot
+
+RNA-seq log₂FC (x) vs. methylation log fold change (y) for all
+overlapping EndMT panel genes. Spearman correlation tests whether
+transcriptomic and epigenetic changes track together.
+
+```{r Concordance-Scatter-EndMT, fig.width=8, fig.height=7, dpi=300}
+# ── Correlation ──
+cor_test <- cor.test(merged$rna_log2FC, merged$meth_logFC, method = "spearman")
+
+# ── Label key genes + outliers ──
+key_genes <- c("SERPINE1", "TIMP1", "TIMP3", "ACTA2", "CDH5", "CDH2",
+               "PECAM1", "NOS3", "TGFBR2", "SMAD3", "SMAD4", "FN1",
+               "COL1A1", "COL3A1", "SNAI1", "SNAI2", "TWIST1", "TWIST2",
+               "ZEB1", "ZEB2", "MIR200C", "NOTCH1", "NOTCH3", "VWF",
+               "TEK", "SOX9", "POSTN", "LOX", "LOXL2", "S100A4")
+# Also label genes with large effects in either dataset
+big_rna  <- merged$symbol[abs(merged$rna_log2FC) > 1]
+big_meth <- merged$symbol[abs(merged$meth_logFC) > 0.5]
+label_genes <- unique(c(intersect(key_genes, merged$symbol), big_rna, big_meth))
+
+merged$label <- ifelse(merged$symbol %in% label_genes, merged$symbol, NA)
+
+# ── Classify quadrants ──
+merged$direction <- ifelse(
+  merged$rna_log2FC > 0 & merged$meth_logFC > 0, "Both Up/Hyper",
+  ifelse(merged$rna_log2FC < 0 & merged$meth_logFC < 0, "Both Down/Hypo",
+  ifelse(merged$rna_log2FC > 0 & merged$meth_logFC < 0, "Up / Hypo",
+  ifelse(merged$rna_log2FC < 0 & merged$meth_logFC > 0, "Down / Hyper",
+  "Unchanged"))))
+
+# ── Plot ──
+ggplot(merged, aes(x = rna_log2FC, y = meth_logFC)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_point(aes(color = direction), size = 2.5, alpha = 0.75) +
+  scale_color_manual(values = c(
+    "Both Up/Hyper"  = "#E41A1C",
+    "Both Down/Hypo" = "#4DAF4A",
+    "Up / Hypo"      = "#FF7F00",
+    "Down / Hyper"   = "#984EA3",
+    "Unchanged"      = "grey60"
+  ), name = "Direction") +
+  geom_text_repel(
+    aes(label = label),
+    size          = 3,
+    max.overlaps  = 40,
+    segment.size  = 0.3,
+    segment.color = "grey40",
+    show.legend   = FALSE
+  ) +
+  geom_smooth(method = "lm", se = TRUE, color = "black",
+              linetype = "solid", linewidth = 0.6, alpha = 0.15) +
+  annotate("text",
+    x = max(merged$rna_log2FC) * 0.55,
+    y = max(merged$meth_logFC) * 0.95,
+    label = paste0("Spearman ρ = ", round(cor_test$estimate, 3),
+                   "\np = ", signif(cor_test$p.value, 3),
+                   "\nn = ", nrow(merged), " genes"),
+    hjust = 0, size = 4, fontface = "italic"
+  ) +
+  labs(
+    title = "Expression–Methylation Concordance (EndMT Panel)",
+    subtitle = "Aneuploid vs. Euploid — RNA-seq log₂FC vs. Methylation logFC",
+    x = "RNA-seq Log₂ Fold Change (Aneuploid / Euploid)",
+    y = "Methylation Log Fold Change (Aneuploid / Euploid)"
+  ) +
+  theme_bw(base_size = 13) +
+  theme(
+    plot.title    = element_text(hjust = 0.5, face = "bold"),
+    plot.subtitle = element_text(hjust = 0.5, size = 11),
+    legend.position = "right"
+  )
+```
+
+### Direction Agreement Table
+
+Contingency table and Fisher's exact test assessing whether the
+direction of change in expression and methylation are associated
+across the EndMT panel.
+
+```{r concordance-table}
+# ── Classify direction for contingency table ──
+merged$rna_dir  <- ifelse(merged$rna_log2FC > 0, "RNA Up", "RNA Down")
+merged$meth_dir <- ifelse(merged$beta_diff > 0, "Hypermethylated", "Hypomethylated")
+
+# 2×2 table
+conting <- table(merged$rna_dir, merged$meth_dir)
+knitr::kable(conting, caption = "Direction agreement: RNA-seq vs. Methylation (EndMT genes)")
+
+# Fisher's exact test
+fisher_res <- fisher.test(conting)
+cat("\nFisher's exact test p-value:", signif(fisher_res$p.value, 4),
+    "\nOdds ratio:", round(fisher_res$estimate, 2), "\n")
+```
+
+### Volcano Plot — EndMT Panel Highlighted
+
+Same volcano as before but with EndMT panel genes highlighted in blue,
+showing which genes from the methylation panel are also transcriptionally
+dysregulated.
+
+```{r Volcano-EndMT-Highlighted, fig.width=10, fig.height=7, dpi=300}
+vol_df$in_endmt <- vol_df$symbol %in% merged$symbol
+
+# Layered: grey background, then EndMT genes on top
+vol_df$endmt_label <- ifelse(
+  vol_df$symbol %in% label_genes & vol_df$in_endmt, vol_df$symbol, NA
+)
+
+ggplot() +
+  # Background: all genes (grey)
+  geom_point(
+    data = vol_df[!vol_df$in_endmt, ],
+    aes(x = log2FoldChange, y = neg_log10_padj),
+    color = "grey80", size = 1, alpha = 0.5
+  ) +
+  # Foreground: EndMT panel genes
+  geom_point(
+    data = vol_df[vol_df$in_endmt, ],
+    aes(x = log2FoldChange, y = neg_log10_padj, color = Regulated),
+    size = 2.5, alpha = 0.85
+  ) +
+  scale_colour_manual(
+    values = c("Down" = "#4DAF4A", "None" = "#377EB8", "Up" = "#E41A1C"),
+    name   = "EndMT Gene Regulation"
+  ) +
+  geom_hline(yintercept = -log10(fdr_cutoff), linetype = "dashed", color = "grey40") +
+  geom_vline(xintercept = c(-log2(fc_cutoff), log2(fc_cutoff)),
+             linetype = "dashed", color = "grey40") +
+  geom_text_repel(
+    data = vol_df[vol_df$in_endmt, ],
+    aes(x = log2FoldChange, y = neg_log10_padj, label = endmt_label),
+    size          = 3,
+    max.overlaps  = 40,
+    segment.size  = 0.3,
+    segment.color = "grey40",
+    show.legend   = FALSE
+  ) +
+  labs(
+    title = "Volcano Plot — EndMT Panel Genes Highlighted",
+    subtitle = paste0(sum(vol_df$in_endmt), " EndMT genes mapped in RNA-seq data"),
+    x = "Log₂ Fold Change",
+    y = expression(-log[10](Adjusted~p-Value))
+  ) +
+  theme_bw(base_size = 13) +
+  theme(
+    plot.title    = element_text(hjust = 0.5, face = "bold"),
+    plot.subtitle = element_text(hjust = 0.5, size = 11),
+    legend.position = "right"
+  )
+```
+
+### EndMT Panel Heatmap
+
+Expression heatmap of EndMT panel genes present in the RNA-seq data,
+showing aneuploid vs. euploid clustering on this targeted gene set.
+
+```{r EndMT-Heatmap, fig.width=10, fig.height=10, dpi=300}
+# ── Find Ensembl IDs for EndMT panel genes ──
+endmt_symbols <- merged$symbol
+ensembl_to_symbol <- data.frame(
+  ensembl = names(symbol_map),
+  symbol  = as.character(symbol_map),
+  stringsAsFactors = FALSE
+)
+endmt_ensembl <- ensembl_to_symbol$ensembl[ensembl_to_symbol$symbol %in% endmt_symbols]
+endmt_ensembl <- endmt_ensembl[endmt_ensembl %in% rownames(vst_mat)]
+
+if (length(endmt_ensembl) >= 2) {
+  # Get direction bar from merged data
+  endmt_bar <- setNames(
+    ifelse(merged$rna_log2FC[match(
+      symbol_map[endmt_ensembl], merged$symbol
+    )] > 0, 1, -1),
+    endmt_ensembl
+  )
+  endmt_bar[is.na(endmt_bar)] <- 0
+
+  # Sort by direction
+  ord <- order(endmt_bar)
+  endmt_ensembl <- endmt_ensembl[ord]
+  endmt_bar     <- endmt_bar[ord]
+
+  draw_deg_heatmap(endmt_ensembl, endmt_bar,
+    title = paste0("EndMT Panel Genes (n = ", length(endmt_ensembl), ")"),
+    show_names = TRUE)
+} else {
+  cat("Fewer than 2 EndMT genes mapped — skipping heatmap.\n")
+}
+```
+
+### Merged Summary Table
+
+Full table of EndMT panel genes with both RNA-seq and methylation data
+for supplementary material.
+
+```{r concordance-export}
+export_df <- merged[order(merged$rna_padj), c(
+  "symbol", "rna_log2FC", "rna_padj", "rna_reg",
+  "meth_logFC", "beta_diff", "direction"
+)]
+colnames(export_df) <- c(
+  "Gene", "RNA_log2FC", "RNA_padj", "RNA_Regulation",
+  "Meth_logFC", "Meth_BetaDiff", "Concordance_Direction"
+)
+
+knitr::kable(
+  head(export_df, 30),
+  caption = "Top 30 EndMT genes by RNA-seq significance (merged with methylation)",
+  digits = 3
+)
+
+
+```
+
+
+## PAR1 Gene Expression Analysis
+
+Pseudoautosomal region 1 (PAR1) genes escape X-inactivation and are
+present in two copies in 46,XX but only one copy in 45,X (Turner
+syndrome). Dosage differences in these genes confirm karyotype at
+the transcriptomic level and are directly relevant to TS phenotypes.
+This analysis replicates the MIT/Whitehead PAR1 violin plots
+(Adrianna San Roman) using our RNA-seq data and format.
+
+```{r PAR1-expression-setup, message=FALSE, warning=FALSE}
+library(org.Hs.eg.db)
+
+# ── PAR1 gene list (from MIT/Whitehead analysis) ──
+par1_genes <- c(
+ "AKAP17A", "ASMT", "ASMTL", "ASMTL-AS1",
+ "CD99", "CSF2RA", "DHRSX", "GTPBP6",
+ "IL3RA", "LINC00106", "LINC00685", "PLCXD1",
+ "PPP2R3B", "SLC25A6", "ZBED1"
+)
+
+# You can also add SHOX and other PAR1 genes of interest:
+# par1_genes <- c(par1_genes, "SHOX", "CRLF2", "P2RY8", "XG")
+
+# ── Map gene symbols → Ensembl IDs present in our data ──
+# Use the symbol_map built in heatmap-setup (names = Ensembl, values = symbol)
+ensembl_to_sym <- data.frame(
+ ensembl = names(symbol_map),
+ symbol  = as.character(symbol_map),
+ stringsAsFactors = FALSE
+)
+
+par1_map <- ensembl_to_sym[ensembl_to_sym$symbol %in% par1_genes, ]
+par1_map <- par1_map[par1_map$ensembl %in% rownames(counts), ]
+
+cat("PAR1 genes found in RNA-seq data:", nrow(par1_map), "of", length(par1_genes), "\n")
+cat("Genes found:", paste(par1_map$symbol, collapse = ", "), "\n")
+cat("Genes missing:", paste(setdiff(par1_genes, par1_map$symbol), collapse = ", "), "\n")
+```
+
+### PAR1 Violin Plots — Normalized Counts by Group
+
+Individual violin plots per PAR1 gene showing normalized counts
+across control sample groups (Aneuploid, Euploid).
+Expected pattern: lower expression in Aneuploid (45,X) samples vs.
+Euploid (46,XX) samples, consistent with X-linked dosage.
+
+```{r PAR1-violin-plots, fig.width=14, fig.height=10, dpi=300}
+library(ggplot2)
+library(tidyr)
+
+# ── Get DESeq2 normalized counts ──
+norm_counts <- counts(dds, normalized = TRUE)
+
+# ── Build long-format data frame for PAR1 genes ──
+par1_expr <- norm_counts[par1_map$ensembl, , drop = FALSE]
+rownames(par1_expr) <- par1_map$symbol[match(rownames(par1_expr), par1_map$ensembl)]
+
+par1_long <- as.data.frame(par1_expr)
+par1_long$Gene <- rownames(par1_long)
+par1_long <- pivot_longer(par1_long, cols = -Gene,
+                          names_to = "Sample", values_to = "NormCounts")
+
+# ── Assign group labels ──
+par1_long$Group <- factor(gsub("_[0-9]+$", "", par1_long$Sample))
+
+# ── Order groups: Aneuploid and Euploid only (controls) ──
+par1_long$Group <- factor(par1_long$Group,
+  levels = c("Aneuploid", "Euploid"))
+
+# ── Karyotype label for coloring ──
+par1_long$Karyotype <- ifelse(grepl("Aneuploid", par1_long$Group),
+                              "45,X", "46,XX")
+
+# ── Faceted violin plot (MIT style) ──
+ggplot(par1_long, aes(x = Group, y = NormCounts, fill = Karyotype)) +
+  geom_violin(scale = "width", alpha = 0.6, color = "grey40", linewidth = 0.4) +
+  geom_jitter(width = 0.15, size = 1.5, alpha = 0.8,
+              aes(color = Karyotype)) +
+  stat_summary(fun = median, geom = "crossbar", width = 0.4,
+               linewidth = 0.5, color = "blue") +
+  facet_wrap(~ Gene, scales = "free_y", ncol = 4) +
+  scale_fill_manual(values = c("45,X" = "grey70", "46,XX" = "#E78AC3")) +
+  scale_color_manual(values = c("45,X" = "grey30", "46,XX" = "#E31A8B")) +
+  labs(
+    title    = "PAR1 Gene Expression in Endothelial Cells",
+    subtitle = "Normalized counts — Expected: lower in Aneuploid (45,X) vs. Euploid (46,XX)",
+    x        = NULL,
+    y        = "Normalized Counts"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    plot.title      = element_text(hjust = 0.5, face = "bold", size = 14),
+    plot.subtitle   = element_text(hjust = 0.5, size = 11),
+    axis.text.x     = element_text(angle = 45, hjust = 1, size = 8),
+    strip.text      = element_text(face = "bold", size = 10),
+    strip.background = element_rect(fill = "white", color = "grey50"),
+    legend.position = "top",
+    panel.spacing   = unit(0.8, "lines")
+  )
+```
+
+### PAR1 Heatmap — Aneuploid vs. Euploid Controls
+
+Expression heatmap of PAR1 genes using the same draw_deg_heatmap()
+function as the DEG heatmaps above, for visual consistency.
+
+```{r PAR1-heatmap, fig.width=10, fig.height=6, dpi=300}
+# ── Get Ensembl IDs for PAR1 genes that are in the VST matrix ──
+par1_ensembl <- par1_map$ensembl[par1_map$ensembl %in% rownames(vst_mat)]
+
+if (length(par1_ensembl) >= 2) {
+  # Get fold-change direction from DESeq2 results
+  par1_res <- as.data.frame(res[par1_ensembl, ])
+  par1_bar <- ifelse(par1_res$log2FoldChange > 0, 1, -1)
+  par1_bar[is.na(par1_bar)] <- 0
+  names(par1_bar) <- par1_ensembl
+
+  # Sort by direction
+  ord <- order(par1_bar)
+  par1_ensembl <- par1_ensembl[ord]
+  par1_bar     <- par1_bar[ord]
+
+  draw_deg_heatmap(par1_ensembl, par1_bar,
+    title = paste0("PAR1 Gene Expression (n = ",
+                   length(par1_ensembl), ")"),
+    show_names = TRUE)
+} else {
+  cat("Fewer than 2 PAR1 genes mapped — skipping heatmap.\n")
+}
+```
+
+### PAR1 Fold-Change Summary
+
+Bar plot showing log₂ fold change (Aneuploid vs. Euploid) for each
+PAR1 gene, with significance indicated by color.
+
+```{r PAR1-foldchange-bar, fig.width=10, fig.height=5, dpi=300}
+# ── Extract DESeq2 results for PAR1 genes ──
+par1_results <- as.data.frame(res[par1_map$ensembl, ])
+par1_results$symbol <- par1_map$symbol[match(rownames(par1_results), par1_map$ensembl)]
+par1_results <- par1_results[!is.na(par1_results$padj), ]
+
+# ── Significance label ──
+par1_results$Significance <- ifelse(
+  par1_results$padj < 0.01, "FDR < 0.01",
+  ifelse(par1_results$padj < 0.05, "FDR < 0.05",
+  ifelse(par1_results$padj < 0.1, "FDR < 0.1", "NS")))
+
+par1_results$Significance <- factor(par1_results$Significance,
+  levels = c("FDR < 0.01", "FDR < 0.05", "FDR < 0.1", "NS"))
+
+# ── Sort by fold change ──
+par1_results <- par1_results[order(par1_results$log2FoldChange), ]
+par1_results$symbol <- factor(par1_results$symbol, levels = par1_results$symbol)
+
+ggplot(par1_results, aes(x = symbol, y = log2FoldChange, fill = Significance)) +
+  geom_col(width = 0.7, color = "grey30", linewidth = 0.3) +
+  geom_hline(yintercept = 0, linewidth = 0.5) +
+  geom_hline(yintercept = c(-1, 1), linetype = "dashed", color = "grey50") +
+  scale_fill_manual(values = c(
+    "FDR < 0.01" = "#E41A1C",
+    "FDR < 0.05" = "#FF7F00",
+    "FDR < 0.1"  = "#FDBF6F",
+    "NS"         = "grey70"
+  )) +
+  labs(
+    title    = "PAR1 Gene Fold Changes — Aneuploid (45,X) vs. Euploid (46,XX)",
+    subtitle = "Expected: negative log₂FC (lower expression in monosomic X)",
+    x        = NULL,
+    y        = "Log₂ Fold Change (Aneuploid / Euploid)"
+  ) +
+  coord_flip() +
+  theme_bw(base_size = 12) +
+  theme(
+    plot.title    = element_text(hjust = 0.5, face = "bold"),
+    plot.subtitle = element_text(hjust = 0.5, size = 11),
+    legend.position = "right"
+  )
+```
+
+### PAR1 Summary Table
+
+```{r PAR1-summary-table}
+par1_table <- par1_results[, c("symbol", "log2FoldChange", "padj", "Significance")]
+colnames(par1_table) <- c("Gene", "Log2FC", "Adj_pValue", "Significance")
+par1_table <- par1_table[order(par1_table$Adj_pValue), ]
+
+knitr::kable(par1_table, row.names = FALSE, digits = 4,
+  caption = "PAR1 Gene Expression: Aneuploid (45,X) vs. Euploid (46,XX) in iPSC-ECs")
+```
+
+
+
+
+
+## TIMP1/TIMP3 and MMP2/MMP9 Expression Analysis
+
+TIMP1 (Xp11.23) is an X-linked gene that escapes X-inactivation.
+Trolle et al. (2016) identified TIMP1 as a differentially methylated
+region in 45,X leukocytes, and Corbitt et al. (2018) demonstrated
+that haploinsufficiency of TIMP1 combined with TIMP3 risk alleles
+on chromosome 22 leads to >10-fold increased risk of bicuspid
+aortic valve in Turner syndrome (Viuff et al., 2019).
+
+Here we examine expression of TIMP1, TIMP3, MMP2, and MMP9
+in control (untreated) endothelial cells to assess:
+
+1. **Baseline karyotype effect**: Is TIMP1 upregulated despite X monosomy?
+2. **TIMP–MMP balance**: Is the protease–antiprotease equilibrium
+   shifted in 45,X endothelial cells at baseline?
+
+```{r TIMP-MMP-setup, message=FALSE, warning=FALSE}
+library(ggplot2)
+library(tidyr)
+library(ggpubr)
+
+# ── Target genes ──
+timp_mmp_genes <- c("TIMP1", "TIMP3", "MMP2", "MMP9")
+
+# ── Map to Ensembl IDs in our data ──
+timp_map <- ensembl_to_sym[ensembl_to_sym$symbol %in% timp_mmp_genes, ]
+timp_map <- timp_map[timp_map$ensembl %in% rownames(counts), ]
+
+cat("TIMP/MMP genes found:", nrow(timp_map), "of", length(timp_mmp_genes), "\n")
+cat("Found:", paste(timp_map$symbol, collapse = ", "), "\n")
+cat("Missing:", paste(setdiff(timp_mmp_genes, timp_map$symbol), collapse = ", "), "\n")
+```
+
+### TIMP/MMP Violin Plots — Normalized Counts by Karyotype
+
+Individual violin plots showing normalized expression of TIMP1,
+TIMP3, MMP2, and MMP9 in control samples. Key expectations:
+
+- **TIMP1**: Despite X monosomy (one copy), may show compensatory
+  upregulation via promoter hypomethylation (Trolle et al., 2016).
+- **TIMP3**: Autosomal (chr 22); expression differences would reflect
+  karyotype-driven regulation independent of dosage.
+- **MMP2/MMP9**: Gelatinases involved in ECM remodeling and aortic
+  aneurysm pathogenesis; baseline differences in 45,X cells
+  would indicate altered protease–antiprotease balance.
+
+```{r TIMP-MMP-violin, fig.width=10, fig.height=8, dpi=300}
+# ── Get normalized counts ──
+norm_counts <- counts(dds, normalized = TRUE)
+
+# ── Build long-format data ──
+timp_expr <- norm_counts[timp_map$ensembl, , drop = FALSE]
+rownames(timp_expr) <- timp_map$symbol[match(rownames(timp_expr), timp_map$ensembl)]
+
+timp_long <- as.data.frame(timp_expr)
+timp_long$Gene <- rownames(timp_long)
+timp_long <- pivot_longer(timp_long, cols = -Gene,
+                          names_to = "Sample", values_to = "NormCounts")
+
+# ── Karyotype labels from metadata ──
+timp_long$Karyotype <- factor(
+  ifelse(mtd[timp_long$Sample, "Karyotype"] == "45XO", "45,X", "46,XX"),
+  levels = c("46,XX", "45,X"))
+
+timp_long$Gene <- factor(timp_long$Gene, levels = c("TIMP1", "TIMP3", "MMP2", "MMP9"))
+
+# ── Violin + jitter plot ──
+ggplot(timp_long, aes(x = Karyotype, y = NormCounts, fill = Karyotype)) +
+  geom_violin(scale = "width", alpha = 0.6, color = "grey40", linewidth = 0.4) +
+  geom_jitter(width = 0.15, size = 2, alpha = 0.8,
+              aes(color = Karyotype)) +
+  stat_summary(fun = median, geom = "crossbar", width = 0.4,
+               linewidth = 0.5, color = "blue") +
+  facet_wrap(~ Gene, scales = "free_y", ncol = 2) +
+  scale_fill_manual(values = c("46,XX" = "#E78AC3", "45,X" = "grey70")) +
+  scale_color_manual(values = c("46,XX" = "#E31A8B", "45,X" = "grey30")) +
+  labs(
+    title    = "TIMP1/TIMP3 and MMP2/MMP9 Expression in Control Endothelial Cells",
+    subtitle = "Normalized counts by karyotype (untreated)",
+    x        = NULL,
+    y        = "Normalized Counts"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    plot.title      = element_text(hjust = 0.5, face = "bold", size = 14),
+    plot.subtitle   = element_text(hjust = 0.5, size = 11),
+    strip.text      = element_text(face = "bold", size = 12),
+    strip.background = element_rect(fill = "white", color = "grey50"),
+    legend.position = "top",
+    panel.spacing   = unit(1, "lines")
+  )
+```
+
+### TIMP/MMP Bar Plot — Mean Expression ± SE by Karyotype
+
+Grouped bar plot showing mean normalized counts with standard error
+bars for direct comparison between karyotypes at baseline.
+
+```{r TIMP-MMP-barplot, fig.width=10, fig.height=6, dpi=300}
+library(dplyr)
+
+# ── Compute mean ± SE per gene × karyotype ──
+timp_summary <- timp_long %>%
+  group_by(Gene, Karyotype) %>%
+  summarise(
+    Mean = mean(NormCounts),
+    SE   = sd(NormCounts) / sqrt(n()),
+    .groups = "drop"
+  )
+
+ggplot(timp_summary, aes(x = Gene, y = Mean, fill = Karyotype)) +
+  geom_col(position = position_dodge(0.8), width = 0.7, color = "grey30", linewidth = 0.3) +
+  geom_errorbar(
+    aes(ymin = Mean - SE, ymax = Mean + SE),
+    position = position_dodge(0.8), width = 0.25, linewidth = 0.4
+  ) +
+  scale_fill_manual(values = c("46,XX" = "#E78AC3", "45,X" = "grey70")) +
+  labs(
+    title    = "TIMP/MMP Mean Expression ± SE (Controls)",
+    subtitle = "Baseline karyotype comparison",
+    x        = NULL,
+    y        = "Mean Normalized Counts"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    plot.title      = element_text(hjust = 0.5, face = "bold", size = 14),
+    plot.subtitle   = element_text(hjust = 0.5, size = 11),
+    legend.position = "top"
+  )
+```
+
+### TIMP/MMP Fold Changes — Baseline Contrast
+
+Extract log₂FC and adjusted p-values for TIMP1, TIMP3, MMP2, MMP9
+from the Karyotype_45XO_vs_46XX contrast (controls only).
+
+```{r TIMP-MMP-contrasts, message=FALSE}
+# ── Extract results for TIMP/MMP genes ──
+r <- results(dds, name = "Karyotype_45XO_vs_46XX", alpha = 0.05)
+timp_results <- as.data.frame(r[timp_map$ensembl, ])
+timp_results$symbol <- timp_map$symbol[match(rownames(timp_results), timp_map$ensembl)]
+timp_results$Contrast <- "45,X vs 46,XX (Controls)"
+timp_results <- timp_results[!is.na(timp_results$symbol),
+  c("symbol", "log2FoldChange", "padj", "Contrast")]
+
+# Significance labels
+timp_results$Sig <- ifelse(
+  timp_results$padj < 0.001, "***",
+  ifelse(timp_results$padj < 0.01, "**",
+  ifelse(timp_results$padj < 0.05, "*",
+  ifelse(timp_results$padj < 0.1, "†", "NS"))))
+
+knitr::kable(
+  timp_results[order(timp_results$symbol), ],
+  digits = 4, row.names = FALSE,
+  caption = "TIMP1, TIMP3, MMP2, MMP9: Log₂FC and significance (Controls Only)\n(† FDR<0.1, * FDR<0.05, ** FDR<0.01, *** FDR<0.001)")
+```
+
+### TIMP–MMP Balance Score
+
+Compute a simple protease–antiprotease balance metric per sample:
+**Balance = log₂[(TIMP1 + TIMP3) / (MMP2 + MMP9)]** using normalized counts.
+A higher ratio indicates antiprotease dominance; a lower ratio
+indicates protease dominance and potentially increased ECM degradation.
+
+```{r TIMP-MMP-balance, fig.width=7, fig.height=5, dpi=300}
+# ── Compute balance per sample ──
+timp1_id <- timp_map$ensembl[timp_map$symbol == "TIMP1"]
+timp3_id <- timp_map$ensembl[timp_map$symbol == "TIMP3"]
+mmp2_id  <- timp_map$ensembl[timp_map$symbol == "MMP2"]
+mmp9_id  <- timp_map$ensembl[timp_map$symbol == "MMP9"]
+
+genes_present <- c(
+  TIMP1 = length(timp1_id) > 0,
+  TIMP3 = length(timp3_id) > 0,
+  MMP2  = length(mmp2_id) > 0,
+  MMP9  = length(mmp9_id) > 0
+)
+
+if (all(genes_present)) {
+  balance_df <- data.frame(
+    Sample    = colnames(norm_counts),
+    TIMP_sum  = as.numeric(norm_counts[timp1_id, ] + norm_counts[timp3_id, ]),
+    MMP_sum   = as.numeric(norm_counts[mmp2_id, ] + norm_counts[mmp9_id, ]),
+    stringsAsFactors = FALSE
+  )
+  balance_df$Balance <- log2(balance_df$TIMP_sum / balance_df$MMP_sum)
+
+  balance_df$Karyotype <- factor(
+    ifelse(mtd[balance_df$Sample, "Karyotype"] == "45XO", "45,X", "46,XX"),
+    levels = c("46,XX", "45,X"))
+
+  ggplot(balance_df, aes(x = Karyotype, y = Balance, fill = Karyotype)) +
+    geom_boxplot(alpha = 0.6, outlier.shape = NA, width = 0.5) +
+    geom_jitter(width = 0.1, size = 2.5, aes(color = Karyotype), alpha = 0.8) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+    scale_fill_manual(values = c("46,XX" = "#E78AC3", "45,X" = "grey70")) +
+    scale_color_manual(values = c("46,XX" = "#E31A8B", "45,X" = "grey30")) +
+    labs(
+      title    = "TIMP–MMP Balance Score (Controls)",
+      subtitle = "Log₂[(TIMP1 + TIMP3) / (MMP2 + MMP9)] — Higher = antiprotease dominant",
+      x        = NULL,
+      y        = "Log₂ Balance (TIMP / MMP)"
+    ) +
+    theme_bw(base_size = 12) +
+    theme(
+      plot.title    = element_text(hjust = 0.5, face = "bold", size = 14),
+      plot.subtitle = element_text(hjust = 0.5, size = 10),
+      legend.position = "top"
+    )
+} else {
+  cat("Missing genes:", paste(names(genes_present)[!genes_present], collapse = ", "),
+      "\nSkipping balance analysis.\n")
+}
+```
